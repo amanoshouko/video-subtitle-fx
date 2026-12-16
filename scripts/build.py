@@ -29,7 +29,13 @@ FFMPEG_FALLBACKS = [
 def find_tool(name):
     if name == "ffmpeg":
         exe = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ffmpeg.exe")
-        return exe if os.path.isfile(exe) else None
+        if os.path.isfile(exe):
+            return exe
+        # 未随包携带 ffmpeg 时（Linux / Codex Cloud）回退到环境变量或 PATH
+        p = os.environ.get("FFMPEG")
+        if p and os.path.exists(p):
+            return p
+        return shutil.which("ffmpeg")
     p = os.environ.get(name.upper())
     if p and os.path.exists(p):
         return p

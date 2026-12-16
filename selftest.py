@@ -606,7 +606,9 @@ def verify_editor(app):
     from pathlib import Path
     from unittest.mock import patch
     print("\n[新增] 工程、预设、排版、输出")
-    check("本地 ffmpeg 与透明层默认值", G.find_tool("ffmpeg")==os.path.join(G.SKILL,"ffmpeg.exe")
+    _ff = G.find_tool("ffmpeg")
+    check("本地 ffmpeg 与透明层默认值", bool(_ff)
+          and (os.name != "nt" or _ff == os.path.join(G.SKILL, "ffmpeg.exe"))
           and app.fmt_prores.get() and not app.fmt_preview.get() and not app.fmt_burned.get())
     check("歌词框及窗口快捷键",all(app.bind(k) and app.lyric.text.bind(k)
           for k in ("<Control-z>","<Control-y>","<Control-s>","<Control-o>","<F1>","<F5>")))
