@@ -99,7 +99,9 @@ HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
 
 `assets/fonts/` 里的字体多数来自公开来源（しょかき、衡山毛筆、Yomogi、Klee One、Noto、
 霞鹜文楷、WDXL Lubrifont 等），随字体附有 `*-OFL.txt` 授权文本时请一并保留。
-字体文件本身不打进这个仓库。
+字体在仓库里打包为 `assets/fonts.zip`；`cloud_setup.sh` 会解压到 `assets/fonts/`。
+
+云端跑法见 [CLOUD.md](CLOUD.md)。
 
 ## 文档
 
