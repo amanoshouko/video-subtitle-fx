@@ -61,7 +61,13 @@ FFPROBE_CANDIDATES = [
 def find_tool(name):
     if name == "ffmpeg":
         exe = os.path.join(SKILL, "ffmpeg.exe")
-        return exe if os.path.isfile(exe) else None
+        if os.path.isfile(exe):
+            return exe
+        # 未随包携带 ffmpeg 时（Linux / Codex Cloud）回退到环境变量或 PATH
+        p = os.environ.get("FFMPEG")
+        if p and os.path.exists(p):
+            return p
+        return shutil.which("ffmpeg")
     p = os.environ.get(name.upper())
     if p and os.path.exists(p):
         return p
@@ -866,6 +872,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._pv_segments = []
         self._pv_starts = []
         self._pv_ptr = 0
+        self._seg_starts = []
 
         self.cross_join = tk.BooleanVar(value=True)
         self.vertical = tk.BooleanVar(value=False)
@@ -1385,6 +1392,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             errs.insert(0,"整体偏移必须是秒数")
         self.lyric_errors = errs
         self.segs = segs
+        self._seg_starts = [s["t0"] for s in segs]
         self._pv_segments = []
         self._pv_starts = []
         self.rows=scan_lyric_lines(txt)
@@ -1762,11 +1770,11 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         try:
             ctx=R.Ctx(w,h,fps,R.resolve_font(self.font_path()))
             canvas=Image.new("RGBA",(w,h))
-            starts = [s["t0"] for s in self.segs]
-            end = bisect.bisect_right(starts, t)
+            end = bisect.bisect_right(self._seg_starts, t)
+            current_params = self.params()
             for s in self.segs[max(0, end - 8):end]:
                 if s["t0"]<=t<s["t0"]+s["dur"]:
-                    resolved=prepare_segment(s,self.style.get(),self.params(),kana=self.kana.get())
+                    resolved=prepare_segment(s,self.style.get(),current_params,kana=self.kana.get())
                     if resolved.get("missing"):
                         self.status.set(f"当前字体缺字 · {resolved['missing']}    请检查原文或整句字体")
                     elif resolved.get("readings"):
