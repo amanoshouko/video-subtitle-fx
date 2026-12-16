@@ -1,0 +1,1197 @@
+# -*- coding: utf-8 -*-
+"""改完必跑的验收检查。
+
+为什么有这个东西：之前几次改动都只跑了 --smoke（能建窗口就算过），结果
+· Image.frombuffer 那次成片完全没字幕，但所有自检全绿
+· 手写幅度、笔画粗细两个下拉，补丁字符串没匹配上，参数加了控件没建，界面上根本点不到
+· 预览队列一次性搬空，直接播到 201 fps
+
+所以这里的检查原则是：**不信代码，只信实际结果**。
+每一条都要拿到可量化的证据（控件坐标、像素数量、文件字节数），
+任何一条不过，退出码非零。
+
+用法：python\\python.exe selftest.py
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
+import gui as G
+
+FAILS = []
+PASSES = []
+
+
+def ok(name, detail=""):
+    PASSES.append(name)
+    print(f"  [OK] {name}" + (f"  ({detail})" if detail else ""))
+
+
+def fail(name, detail=""):
+    FAILS.append((name, detail))
+    print(f"  [FAIL] {name}" + (f"  —— {detail}" if detail else ""))
+
+
+def check(name, cond, detail=""):
+    (ok if cond else fail)(name, detail)
+    return cond
+
+
+# ---------------------------------------------------------------- 1. 界面控件
+def verify_widgets(app):
+    print("\n[1/6] 界面控件是否真的建出来了")
+    # 关键：不能 withdraw。隐藏的窗口不做布局，所有控件尺寸都是 1px，
+    # 会让检查误报“控件没建出来”。挪到屏幕外显示。
+    app.geometry("1240x980+-4000+-4000")
+    app.deiconify()
+    app.update()
+    app.update_idletasks()
+    for _ in range(10):
+        app.update()
+        time.sleep(0.06)
+
+    got = {"combos": [], "buttons": [], "canvases": [], "texts": []}
+
+    def walk(w):
+        for c in w.winfo_children():
+            cls = c.winfo_class()
+            try:
+                if cls == "TCombobox":
+                    got["combos"].append(c)
+                elif cls == "Button":
+                    got["buttons"].append(c)
+                elif cls == "Canvas":
+                    got["canvases"].append(c)
+                elif cls == "Text":
+                    got["texts"].append(c)
+            except Exception:
+                pass
+            walk(c)
+
+    walk(app)
+    win_right = app.winfo_rootx() + app.winfo_width()
+
+    def find_combo(keyword):
+        for c in got["combos"]:
+            try:
+                if keyword in str(c.cget("values")):
+                    return c
+            except Exception:
+                pass
+        return None
+
+    for label, kw in (("字体下拉", "しょかき"), ("手写幅度下拉", "含蓄"), ("笔画粗细下拉", "很细")):
+        c = find_combo(kw)
+        if c is None:
+            fail(label, "界面上找不到")
+            continue
+        inside = c.winfo_rootx() + c.winfo_width() <= win_right
+        check(label, c.winfo_ismapped() and inside,
+              f"位置({c.winfo_rootx()},{c.winfo_rooty()}) 右边缘{c.winfo_rootx() + c.winfo_width()}/{win_right}")
+
+    # 纵向位置：必须有「滑块 + 数值框」两件套。
+    # 曾经数值框被删掉只剩一个 110px 的短滑块，0.8 的范围挤在 110 像素里，
+    # 拖 1 像素跳 0.007，用户想微调根本做不到 —— 而这种缺失不会让出片报错，
+    # 只能靠界面检查兜住。
+    y_entries = []
+
+    def walk_y(w):
+        for c in w.winfo_children():
+            try:
+                if str(c.cget("textvariable")) == str(app.pos_y):
+                    y_entries.append(c)
+            except Exception:
+                pass
+            walk_y(c)
+
+    walk_y(app)
+    check("纵向位置有数值输入框", len(y_entries) >= 1,
+          f"找到 {len(y_entries)} 个绑定 pos_y 的控件（要 1 个 Entry）")
+    if y_entries:
+        e = y_entries[0]
+        check("数值输入框可见", e.winfo_ismapped(), f"class={e.winfo_class()}")
+
+    scale = getattr(app, "y_scale", None)
+    check("纵向位置有滑块", scale is not None)
+    if scale is not None:
+        try:
+            lo, hi = float(scale.cget("from")), float(scale.cget("to"))
+        except Exception:
+            lo, hi = 1.0, 0.0
+        span = hi - lo
+        check("滑块覆盖 0~1 全范围", lo <= 0.001 and hi >= 0.999,
+              f"实际 {lo}~{hi}（整段画面高度都能调）")
+        check("滑块量程够细", span >= 0.9, f"量程 {span:.2f}")
+
+    # 联动：拖滑块写进数字框，填数字回写滑块
+    if scale is not None and y_entries:
+        app._y_slide(0.456)
+        check("拖滑块同步数字框", abs(float(app.pos_y.get()) - 0.456) < 0.01,
+              f"数字框={app.pos_y.get()}")
+        app.pos_y.set("0.1875")
+        app._y_typed()
+        check("填数字同步滑块", abs(float(scale.get()) - 0.1875) < 0.01,
+              f"滑块={scale.get()}")
+        app.pos_y.set("9.9")
+        app._y_typed()
+        check("超范围被夹住", float(app.pos_y.get()) <= 1.0,
+              f"填 9.9 得到 {app.pos_y.get()}")
+        app.pos_y.set("0.83")
+        app._y_typed()
+
+    # 文字色 / 强调色按钮
+    try:
+        b = app.ink_btn
+        check("文字色按钮", b.winfo_ismapped() and b.winfo_rootx() + b.winfo_width() <= win_right,
+              f"底色 {b.cget('bg')}")
+    except Exception as e:
+        fail("文字色按钮", str(e))
+    try:
+        check("强调色按钮", app.color_btn.winfo_ismapped())
+    except Exception as e:
+        fail("强调色按钮", str(e))
+
+    # 时间轴、日志、预览
+    try:
+        check("时间轴画布", app.timeline.winfo_ismapped() and app.timeline.winfo_width() > 100,
+              f"{app.timeline.winfo_width()}px 宽")
+    except Exception as e:
+        fail("时间轴画布", str(e))
+    try:
+        check("日志区", app.logbox.winfo_ismapped() and app.logbox.winfo_height() > 40,
+              f"{app.logbox.winfo_height()}px 高")
+    except Exception as e:
+        fail("日志区", str(e))
+    try:
+        check("预览区", app.preview.winfo_ismapped() and app.preview.winfo_width() > 200,
+              f"{app.preview.winfo_width()}x{app.preview.winfo_height()}")
+    except Exception as e:
+        fail("预览区", str(e))
+
+    # 分栏可拖动
+    try:
+        h0 = app.vpane.sashpos(0)
+        app.vpane.sashpos(0, h0 - 40)
+        app.update_idletasks()
+        h1 = app.vpane.sashpos(0)
+        app.vpane.sashpos(0, h0)
+        check("上下分隔条可拖", abs(h1 - (h0 - 40)) <= 4, f"{h0} -> {h1}")
+    except Exception as e:
+        fail("上下分隔条可拖", str(e))
+
+
+# ---------------------------------------------------------------- 2. 参数生效
+def render_one(text, style, params, w=800, h=300, t=1.4, t0=0.3, dur=3.0):
+    import render as R
+    ctx = R.Ctx(w, h, 25, R.resolve_font(params.get("font")))
+    c = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    R.draw_segment(c, t, {"t0": t0, "dur": dur, "text": text,
+                          "style": style, "params": params}, ctx)
+    return c
+
+
+def ink_of(img, thr=40):
+    return int((np.array(img.getchannel("A")) > thr).sum())
+
+
+def mean_rgb(img, thr=200):
+    a = np.array(img)
+    m = a[:, :, 3] > thr
+    if not m.any():
+        return None
+    px = a[m]
+    return (px[:, 0].mean(), px[:, 1].mean(), px[:, 2].mean())
+
+
+def render_with(params, text="音楽を辞めた", style="D", w=900, h=320):
+    """用给定参数渲染一帧，返回图像。"""
+    import render as R
+    ctx = R.Ctx(w, h, 25, R.resolve_font(params.get("font")))
+    c = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    R.draw_segment(c, 1.4, {"t0": 0.3, "dur": 3.0, "text": text,
+                            "style": style, "params": params}, ctx)
+    return c
+
+
+def verify_params(app):
+    print("\n[2/6] GUI 控件 → params() → 画面，整条链路")
+    font = os.path.join(G.FONT_DIR, "ShokakiSarari.ttf")
+    app.style.set("D")
+    for name, fn in G.FONT_CHOICES:
+        if fn == "ShokakiSarari.ttf":
+            app.font_label.set(name)
+    app.size.set("60")
+    app.pos_y.set("0.5")
+    app.lyric.delete("1.0", "end")
+    app.lyric.insert("1.0", "[00:00.30] テスト")
+    app._reparse()
+
+    # ---- 1. 粗细：控件变了，params 要跟着变，画面也要跟着变
+    try:
+        app.thickness.set("正常")
+        p1 = app.params()
+        app.thickness.set("很粗")
+        p2 = app.params()
+        check("粗细控件 -> params",
+              (p1.get("bold"), p1.get("weight")) != (p2.get("bold"), p2.get("weight")),
+              f"正常 bold={p1.get('bold')} / 很粗 bold={p2.get('bold')}")
+        n1, n2 = ink_of(render_with(p1)), ink_of(render_with(p2))
+        check("粗细 -> 画面变粗", n2 > n1 * 1.25, f"{n1} -> {n2} 像素")
+    except Exception:
+        fail("粗细链路", traceback.format_exc(limit=2))
+
+    # ---- 2. 手写幅度：控件变了，scale_range 要跟着变，整行包围盒也要变
+    try:
+        app.thickness.set("正常")
+        app.hand_style.set("含蓄")
+        p3 = app.params()
+        app.hand_style.set("张扬")
+        p4 = app.params()
+        check("手写幅度控件 -> params",
+              p3.get("scale_range") != p4.get("scale_range"),
+              f"含蓄 {p3.get('scale_range')} / 张扬 {p4.get('scale_range')}")
+        # 逐像素比对，不看整行宽度：宽度受随机布局影响，判定会变成掷骰子
+        a1 = np.array(render_with(dict(p3, write_on=False),
+                                  text="ずっと君を探してた", w=1200, h=400).getchannel("A"))
+        a2 = np.array(render_with(dict(p4, write_on=False),
+                                  text="ずっと君を探してた", w=1200, h=400).getchannel("A"))
+        diff = float((np.abs(a1.astype(int) - a2.astype(int)) > 40).mean())
+        ink1, ink2 = int((a1 > 16).sum()), int((a2 > 16).sum())
+        check("手写幅度 -> 画面有差异", diff > 0.005,
+              f"差异像素 {diff*100:.2f}% · 墨迹 {ink1} / {ink2}")
+    except Exception:
+        fail("手写幅度链路", traceback.format_exc(limit=2))
+
+    # ---- 3. 文字颜色：控件改了 color，画面像素要是那个颜色
+    try:
+        app.ink = (255, 90, 40)
+        p5 = app.params()
+        check("文字色控件 -> params", tuple(p5.get("color") or ()) == (255, 90, 40),
+              f"params 里是 {p5.get('color')}")
+        rgb = mean_rgb(render_with(p5))
+        check("文字色 -> 画面变暖", rgb and rgb[0] > rgb[2] + 60, f"平均 RGB {rgb}")
+    except Exception:
+        fail("文字色链路", traceback.format_exc(limit=2))
+    finally:
+        app.ink = (255, 255, 255)
+
+    # ---- 4. 四种风格都能画（用 GUI 的真实参数）
+    for st in "ABCD":
+        try:
+            app.style.set(st)
+            c = render_with(app.params(), text="テスト")
+            check(f"风格 {st} 渲染", ink_of(c) > 50, f"{ink_of(c)} 像素")
+        except Exception:
+            fail(f"风格 {st} 渲染", traceback.format_exc(limit=2))
+
+    # ---- 5. 空白文本任何风格都不崩
+    for txt in ("", " ", "\n", "  \n "):
+        bad = []
+        for st in "ABCD":
+            try:
+                render_with(app.params(), text=txt, style=st)
+            except Exception:
+                bad.append(st)
+        check(f"空白文本 {txt!r}", not bad, "崩的: " + ",".join(bad) if bad else "")
+
+    # ---- 6. 句尾淡出
+    try:
+        import render as R
+        ctx = R.Ctx(600, 300, 25, font)
+        seg = {"t0": 0.0, "dur": 4.0, "text": "テスト", "style": "D",
+               "params": {"size": 60, "y": 0.5, "font": font, "exit_dur": 0.5, "write_on": False}}
+        c1 = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
+        R.draw_segment(c1, 2.0, seg, ctx)
+        c2 = Image.new("RGBA", (600, 300), (0, 0, 0, 0))
+        R.draw_segment(c2, 3.95, seg, ctx)
+        check("句尾淡出生效", ink_of(c1) > 0 and ink_of(c2, 100) == 0,
+              f"2.0s {ink_of(c1)} 像素 / 3.95s {ink_of(c2, 100)} 像素")
+    except Exception:
+        fail("句尾淡出生效", traceback.format_exc(limit=2))
+
+
+# ---------------------------------------------------------------- 3. 歌词解析
+def verify_parse():
+    print("\n[3/6] 歌词解析")
+    cases = [
+        ("标准格式", "[00:12.40] だから僕は音楽を辞めた\n[00:20.00] 君の名前", 2),
+        ("纯秒数", "12.4 テスト", 1),
+        ("带风格", "[00:01.00] テスト @C", 1),
+        ("注释和空行", "# 注释\n\n[00:01.00] 甲\n\n# 再注释", 1),
+        ("空歌词", "", 0),
+        ("全没时间", "甲\n乙", 0),
+    ]
+    for name, txt, expect in cases:
+        segs, errs = G.parse_lyrics(txt)
+        check(f"解析·{name}", len(segs) == expect, f"得到 {len(segs)} 句，期望 {expect}")
+
+    # 12時の鐘 不能被当成 12 秒
+    segs, _ = G.parse_lyrics("12時の鐘が鳴る")
+    check("解析·数字开头歌词不误判", len(segs) == 0, f"得到 {len(segs)} 句")
+
+
+# ---------------------------------------------------------------- 4. 越界检测
+def verify_overrun():
+    print("\n[4/6] 时间轴越界检测")
+    segs = [{"t0": 1.0, "dur": 2.0, "text": "a"}, {"t0": 30.0, "dur": 2.0, "text": "b"}]
+    over, cut = G.check_overrun(segs, 25.24)
+    check("整句在片外 -> over", len(over) == 1 and len(cut) == 0, f"over={len(over)} cut={len(cut)}")
+
+    segs2 = [{"t0": 24.0, "dur": 2.8, "text": "b"}]
+    over2, cut2 = G.check_overrun(segs2, 25.24)
+    check("起点在片内只是尾巴超 -> 只算 cut", len(over2) == 0 and len(cut2) == 1,
+          f"over={len(over2)} cut={len(cut2)}")
+
+    over3, cut3 = G.check_overrun(segs, 0)
+    check("时长未知不误报", len(over3) == 0 and len(cut3) == 0)
+
+
+# ---------------------------------------------------------------- 5. 出片管线
+def verify_render(app):
+    print("\n[5/6] 出片管线（真出文件，抽帧验证字幕确实在画面里）")
+    V = None
+    for cand in (r"D:\cherry\Data\Files\01a26a41-f0a8-72ba-874d-e0b0caa2aa91.mp4",
+                 r"D:\cherry\Data\Files\bili_frames_src.mp4"):
+        if os.path.exists(cand):
+            V = cand
+            break
+    if not V:
+        V = G.test_video()
+
+    work = tempfile.TemporaryDirectory()
+    out = work.name
+    import render as R
+    R._D_DONE.clear()
+    R._D_BLANK.clear()
+    segs, _ = G.parse_lyrics("[00:00.20] ずっと君を探してた")
+    t0 = time.time()
+    try:
+        res = G.render_job({
+            "video": V, "segs": segs, "w": 852, "h": 480, "fps": 25,
+            "start": 0.0, "end": 1.5, "style": "D",
+            "params": {"size": 60, "y": 0.6, "font": os.path.join(G.FONT_DIR, "ShokakiSarari.ttf"),
+                       "write_on": True, "enter_dur": 0.7, "exit_dur": 0.3,
+                       "color": (255, 230, 120)},
+            "out_dir": out, "name": "v",
+            "font": os.path.join(G.FONT_DIR, "ShokakiSarari.ttf"),
+            "kana": False, "crf": 26, "formats": ["prores", "preview"],
+        }, on_log=lambda s: None)
+    except Exception:
+        fail("出片不报错", traceback.format_exc(limit=3))
+        return None
+
+    check("出片不报错", True, f"{time.time() - t0:.1f}s")
+    if not res:
+        fail("出片产物", "返回空")
+        return None
+    for k, p in res.items():
+        check(f"产物 {k} 存在", os.path.exists(p) and os.path.getsize(p) > 1000,
+              f"{os.path.getsize(p) if os.path.exists(p) else 0} 字节")
+
+    # 关键：抽一帧看字幕真的画在画面里了
+    ff = G.find_tool("ffmpeg")
+    png = os.path.join(out, "verify_frame.png")
+    try:
+        subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                        "-ss", "1.0", "-i", res["preview"], "-frames:v", "1", png],
+                       check=True, capture_output=True)
+        a = np.array(Image.open(png).convert("RGB"))
+        # 字幕是暖黄色，找偏黄的亮像素
+        warm = ((a[:, :, 0] > 150) & (a[:, :, 2] < 140) & (a[:, :, 0].astype(int) - a[:, :, 2] > 40)).sum()
+        check("成片里真的有字幕（关键！）", warm > 50, f"暖色像素 {int(warm)} 个")
+        os.remove(png)
+    except Exception:
+        fail("成片里真的有字幕（关键！）", traceback.format_exc(limit=2))
+
+    work.cleanup()
+    return res
+
+
+# ---------------------------------------------------------------- 6. 边界
+def verify_edges(app):
+    print("\n[6/6] 边界情况")
+    msgs = []
+    for n in ("showwarning", "showinfo", "showerror"):
+        setattr(G.messagebox, n, lambda t, m, nm=n: msgs.append((nm, t)))
+    G.messagebox.askyesno = lambda t, m: False
+    G.messagebox.askyesnocancel = lambda t, m: False
+
+    # 没选视频时点各个按钮
+    app.video.set("")
+    app.info = {"w": 1920, "h": 1080, "fps": 25.0, "dur": 0.0}
+    for name, fn in (("只校验歌词", app.validate_only), ("打开输出目录", app.open_out),
+                     ("重画预览", app.refresh_preview), ("播放预览", app.preview_play),
+                     ("上句", lambda: app.step(-1)), ("下句", lambda: app.step(1))):
+        try:
+            fn()
+            ok(f"无视频点「{name}」不崩")
+        except Exception as e:
+            fail(f"无视频点「{name}」不崩", f"{type(e).__name__}: {e}")
+
+    # 日志框：DarkText 覆盖了 configure/cget，这块曾经整个坏掉而没人发现
+    try:
+        app.log("selftest 日志检查")
+        txt = app.logbox.get("1.0", "end").strip()
+        st = app.logbox.cget("state")
+        check("日志可写可读（DarkText 转发）",
+              "selftest 日志检查" in txt and st == "disabled", f"state={st}")
+    except Exception:
+        fail("日志可写可读（DarkText 转发）", traceback.format_exc(limit=2))
+
+    # 歌词框的锁定/解锁（点拍器依赖它）
+    try:
+        app.lyric.configure(state="disabled")
+        s1 = app.lyric.cget("state")
+        app.lyric.configure(state="normal")
+        s2 = app.lyric.cget("state")
+        check("歌词框锁定/解锁", s1 == "disabled" and s2 == "normal", f"{s1} -> {s2}")
+    except Exception:
+        fail("歌词框锁定/解锁", traceback.format_exc(limit=2))
+
+    # 极端参数
+    app.video.set(G.test_video())
+    if app.video.get():
+        app.info = G.probe_video(app.video.get())
+        app.lyric.delete("1.0", "end")
+        app.lyric.insert("1.0", "[00:00.30] テスト")
+        app._reparse()
+        for size, y in (("1", "0"), ("9999", "1.5"), ("abc", "xyz"), ("", "")):
+            app.size.set(size)
+            app.pos_y.set(y)
+            try:
+                app.refresh_preview()
+                ok(f"极端参数 size={size!r} y={y!r}")
+            except Exception as e:
+                fail(f"极端参数 size={size!r} y={y!r}", f"{type(e).__name__}: {e}")
+
+
+def verify_brush(app):
+    import stroke
+    text = "だから僕は音楽を辞めた"
+    app.video.set("")
+    app.style_label.set("D 手写体")
+    app.font_label.set(G.FONT_CHOICES[0][0])
+    app.size.set("132")
+    app._on_style_pick()
+    font = app.font_path()
+    check("切到 D 默认行书 96px", os.path.basename(font) == "ShokakiSarari.ttf" and app.size.get()=="96")
+    app.pos_y.set(".5")
+    app.hand_style.set("自然")
+    app.enter_dur.set("1.2")
+    app.ink = (255,255,255)
+    for px in (96,40):
+        app.size.set(str(px))
+        for write in (True, False):
+            app.write_on.set(write)
+            totals = []
+            for th in G.THICKNESS:
+                app.thickness.set(th)
+                frame = render_one(text,"D",app.params(),1920,320,t=2.)
+                totals.append(int(np.asarray(frame.getchannel("A")).sum()/255))
+            check(f"{px}px {'逐笔' if write else '整字'}五档墨量逐档分离",
+                  all(y > x*1.08 for x,y in zip(totals,totals[1:])),str(totals))
+    for size in (40,92):
+        keep = True
+        for ch in text:
+            src = np.asarray(stroke._base(font,ch,size)[0])
+            thin = stroke.progress_map(font,ch,size,250)[2]
+            keep &= np.all(thin[src>=50] >= 50) and np.all(thin[src>0]>0)
+        check(f"{size}px 最细档保留每个原笔画像素及 50 级连通域",keep)
+    one = stroke.progress_map(font,"一",96)[2].sum(0)/255
+    line = one[one>1]
+    check("实际截面有起笔、行笔、顿笔、出锋",
+          line[5:15].mean()>line[35:46].mean() and line[-16:-4].max()>line[35:46].mean()*1.3
+          and line[-1]<line.max()*.6, f"峰值 {line.max():.1f}px")
+    on = stroke.progress_map(font,"ら",96)[2]
+    off = stroke.progress_map(font,"ら",96,join=False)[2]
+    check("ら 两笔间有轻牵丝",np.count_nonzero((on>50)&(off<12))>=5)
+    stages = [np.asarray(stroke.glyph_layer(font,"音",96,v)) for v in [0,.11,.46,.83,1]]
+    check("真笔顺从上方起笔、逐帧只增不减",np.where(stages[1]>40)[0].mean()<stages[1].shape[0]*.45
+          and all(np.all(x<=y) and x.sum()<y.sum() for x,y in zip(stages,stages[1:])))
+    app.write_on.set(True)
+    app.thickness.set("正常")
+    app.size.set("96")
+    params=app.params()
+    a = render_one(text,"D",params,1920,320,t=2.)
+    b = render_one(text,"D",params,1920,320,t=2.3)
+    check("写完静止，无纸纹闪动",a.tobytes()==b.tobytes())
+    app.ink=(45,190,232)
+    b = render_one(text,"D",app.params(),1920,320,t=2.)
+    check("切换颜色不复用旧墨色",mean_rgb(b)[0]<60 and mean_rgb(b)[2]>200)
+    check("保留手写倾斜",a.tobytes()!=render_one(text,"D",dict(params,shear=0),1920,320,t=2.).tobytes())
+
+
+def verify_cross_join(app):
+    import render as R
+    from unittest.mock import patch
+    print("\n[新增] 跨字连笔")
+    text = "だから僕は音楽を辞めた"
+    app.cross_join.set(True)
+    app.vertical.set(False)
+    p = dict(app.params(),y=.5,enter_dur=3.1,exit_dur=0,glow=False)
+    original = R._cross_plan
+    plans = []
+    def record(*args):
+        result = original(*args)
+        plans.append(result)
+        return result
+
+    def frame(line=text, t=3.6, w=1920, h=1080, **options):
+        with patch.object(R,"_cross_plan",record):
+            return render_one(line,"D",dict(p,**options),w,h,t=t,t0=0,dur=4)
+    def alpha(image):
+        return np.asarray(image.getchannel("A"))
+
+    finished = frame()
+    plan = plans[-1]
+    check("十一字只择顺势的「から」",list(plan)==[1],str(list(plan)))
+    if not plan:
+        return
+    curve,_,em = plan[1]
+    middle = np.dot([.125,.375,.375,.125],curve)
+    x,y = map(round,middle)
+    def bridge(image):
+        return int(alpha(image)[y-2:y+3,x-2:x+3].max())
+    app.cross_join.set(False)
+    no = frame(cross_join=app.params()["cross_join"])
+    check("GUI 开关控制实际字间牵丝",bridge(no)==0 and 12<bridge(finished)<180)
+    app.cross_join.set(True)
+    zone = np.array(curve)
+    x0,y0 = np.floor(zone.min(0)).astype(int)
+    x1,y1 = np.ceil(zone.max(0)).astype(int)
+    step=3.1/11.23
+    stages=[frame(t=(1+q)*step) for q in (.96,1.08,1.19,1.28)]
+    counts=[np.count_nonzero(alpha(im)[y0:y1,x0+4:x1-4]>8) for im in stages]
+    check("前字写完后牵丝依次延伸",counts[0]==0 and all(a<b for a,b in zip(counts,counts[1:])),str(counts))
+    check("整字淡入和逐笔最终墨迹一致",frame(write_on=False).tobytes()==finished.tobytes())
+    original.cache_clear()
+    R._D_DONE.clear()
+    check("停笔稳定，缓存重建不改变曲线",frame(t=3.9).tobytes()==finished.tobytes())
+    for ch in ("か ら","か、ら","か\nら","だか","音楽"):
+        if frame(ch).tobytes()!=frame(ch,cross_join=False).tobytes():
+            fail("停顿、浊音点和汉字之间不硬连",ch)
+            break
+    else:
+        ok("停顿、浊音点和汉字之间不硬连")
+    check("大字距强制提笔",frame(gap=.4).tobytes()==frame(gap=.4,cross_join=False).tobytes())
+    frame("い"*10)
+    check("重复字组不连续勾连",len(plans[-1])<=1)
+    frame("いつかまた会えるかな")
+    indices=sorted(plans[-1])
+    check("连续书写有间隔",len(indices)>=2 and min(np.diff(indices))>=3,str(indices))
+    frame(vertical=True)
+    vert = plans[-1]
+    check("竖排只向下相接，不跨列",bool(vert) and all(c[-1][1]>c[0][1] for c,_,_ in vert.values()))
+    frame(w=480,h=270,size=24,_source_geometry=(1920,1080,96))
+    check("低清预览复用全尺寸连笔位置",plan==plans[-1])
+    frame(size=40)
+    check("40px 仍保留短牵丝",list(plans[-1])==[1])
+    legacy=app.snapshot()["params"]
+    del legacy["cross_join"]
+    from editor import STYLE_KEYS
+    app.validate_settings(legacy,STYLE_KEYS)
+    check("旧工程与旧预设保持原来的字距",legacy["cross_join"] is False)
+
+
+def verify_editor(app):
+    from pathlib import Path
+    from unittest.mock import patch
+    print("\n[新增] 工程、预设、排版、输出")
+    check("本地 ffmpeg 与透明层默认值", G.find_tool("ffmpeg")==os.path.join(G.SKILL,"ffmpeg.exe")
+          and app.fmt_prores.get() and not app.fmt_preview.get() and not app.fmt_burned.get())
+    check("歌词框及窗口快捷键",all(app.bind(k) and app.lyric.text.bind(k)
+          for k in ("<Control-z>","<Control-y>","<Control-s>","<Control-o>","<F1>","<F5>")))
+    win=app.show_help()
+    check("帮助面板有快捷键和示例",any("Ctrl+S" in str(w["text"]) for w in win.winfo_children()))
+    win.destroy()
+    app.font_popup()
+    tree=app._menu.winfo_children()[0]
+    check("下拉逐款显示真实缩略图",len(tree.get_children())==len(G.FONT_CHOICES)
+          and len({str(tree.item(i,"image")) for i in tree.get_children()})==len(G.FONT_CHOICES))
+    app._menu.destroy()
+    app.style.set("A")
+    app.size.set("77")
+    app.vertical.set(True)
+    app.lyric.replace("1.0","end-1c","1.2 音楽 @D\n3.8 た @B")
+    app.lyric.mark_set("insert","1.0")
+    app.read_line()
+    for k,v in dict(x=".28",y=".41",size="54").items():
+        app.line_fields[k].set(v)
+    app.apply_line()
+    first = app.segs[0]
+    check("本行覆盖互不串行",first["text"]=="音楽" and first["style"]=="D"
+          and first["params"]==dict(x=.28,y=.41,size=54) and not app.segs[1]["params"])
+    app.undo()
+    check("撤销歌词调整",not app.segs[0]["params"])
+    app.redo()
+    check("重做歌词调整",app.segs[0]==first)
+    app.offset.set("-.6")
+    app.finish_edit()
+    check("整体提前保持相对时长",[s["t0"] for s in app.segs]==[.6,3.2] and app.segs[0]["dur"]==first["dur"])
+    app.offset.set("+.4")
+    app.commit_edit()
+    app.redraw_editor()
+    check("整体推迟不改歌词",[s["t0"] for s in app.segs]==[1.6,4.2] and app.snapshot()["lyrics"].startswith("1.2 "))
+    app.undo()
+    check("撤销参数",app.offset.get()=="-.6")
+    app.redo()
+    check("重做参数",app.offset.get()=="+.4")
+    invalid,errors=G.parse_lyrics("1.5 雨 @y=oops @size=9999 @D")
+    check("非法参数报告且不混入字幕",len(errors)==2 and invalid[0]["text"]=="雨")
+    resolved=G.prepare_segment(first,app.style.get(),app.params(),.5)
+    check("播放预览先覆盖再缩放",resolved["params"]["size"]==27 and resolved["params"]["x"]==.28
+          and resolved["params"]["write_on"] and resolved["style"]=="D")
+    for style in "ABCD":
+        p=dict(app.params(),x=.27,y=.5,rule=False)
+        im=render_one("だから",style,p,800,600,t=2.1)
+        x,y,r,b=im.getbbox()
+        check("竖排居左且字形竖向排列 · "+style,b-y>(r-x)*1.8 and 0<x<r<400 and 0<y<b<600)
+    for style in "ABC":
+        totals = []
+        for th in G.THICKNESS:
+            app.thickness.set(th)
+            frame = render_one("音楽",style,dict(app.params(),rule=False),800,500,t=2.)
+            totals.append(int(np.asarray(frame.getchannel("A")).sum()))
+        check("静态字体五档 · "+style,all(x<y for x,y in zip(totals,totals[1:])),str(totals))
+    app.thickness.set("正常")
+    text = "だから僕は音楽を辞めた"
+    p = dict(app.params(),size=96)
+    preview = G.prepare_segment(dict(text=text),"D",p,.25,source=(1920,1080))["params"]
+    _,large = G.R._columns(text,96,p,G.R.Ctx(1920,1080,25,app.font_path()),1.24)
+    _,small = G.R._columns(text,24,preview,G.R.Ctx(480,270,25,app.font_path()),1.24)
+    check("竖排预览与输出分列相同", np.allclose(large,np.asarray(small)*4))
+    _,cells=G.R._columns("音楽\n辞めた",63,{},G.R.Ctx(800,500,25,app.font_path()))
+    check("竖排右列优先、从上到下",cells[0][0]>cells[2][0] and cells[0][1]<cells[1][1])
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path=Path(folder)/"日文工程.json"
+        app.preset_path=Path(folder)/"presets.json"
+        app.preset_name.set("自然行书")
+        app.save_preset()
+        app.size.set("92")
+        app.offset.set("-.2")
+        app.vertical.set(False)
+        app.apply_preset()
+        check("预设落盘并套用，保留歌词和偏移",app.size.get()=="77" and app.vertical.get()
+              and app.offset.get()=="-.2" and "自然行书" in app.read_presets() and app.segs[0]["text"]=="音楽")
+        app.undo()
+        check("预设整组一次撤销",app.size.get()=="92" and not app.vertical.get())
+        app.redo()
+        app.fmt_png.set(True)
+        expected=app.project_data()
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=str(path)):
+            app.save_project(True)
+        app.name.set("二次保存")
+        app.save_project()
+        expected["output"]["name"]="二次保存"
+        app.lyric.delete("1.0","end")
+        app.ink=(1,2,3)
+        app.size.set("56")
+        app.fmt_png.set(False)
+        with patch.object(G.filedialog,"askopenfilename",return_value=str(path)), \
+             patch.object(G.messagebox,"askyesnocancel",return_value=False):
+            app.open_project()
+            check("JSON 工程无损重开",app.project_data()==expected and app.segs[0]["t0"]==1.)
+            write_before=app.project_data()
+            path.write_text('{"format":"subtitle-studio/1"}',"utf8")
+            app.open_project()
+            check("损坏工程不会破坏当前编辑",app.project_data()==write_before)
+        result=G.render_job(dict(video="",segs=app.segs,w=800,h=600,fps=10,
+            start=0,end=2.6,style=app.style.get(),params=app.params(),font=app.font_path(),
+            out_dir=folder,name="竖排",formats=["png","prores"]))
+        files=sorted(Path(result["png"]).glob("*.png"))
+        with Image.open(files[0]) as empty, Image.open(files[-1]) as last:
+            check("PNG 逐帧连续，偏移后的片头全透明",len(files)==26 and empty.getbbox() is None)
+            x,y,r,b=last.getbbox()
+            check("导出本行位置、字号、竖排",abs((x+r)/2-224)<25 and abs((y+b)/2-246)<30 and 80<b-y<148)
+        frame=subprocess.run([G.find_tool("ffmpeg"),"-v","error","-ss","2.4","-i",result["prores"],
+            "-frames:v","1","-pix_fmt","rgba","-f","rawvideo","-"],capture_output=True,check=True)
+        alpha=np.frombuffer(frame.stdout,np.uint8).reshape(600,800,4)[:,:,3]
+        check("ProRes 解码含透明区域和实际字幕",alpha.max()>180 and (alpha==0).mean()>.9)
+    row=G.scan_lyric_lines("た @D @x=0.4 @size=64")[0]
+    app.lyric.configure(state="disabled")
+    app.set_line_time(1,1.56,row["text"],row["suffix"])
+    app.lyric.configure(state="normal")
+    segs,_=G.parse_lyrics(app.lyric.get("1.0","1.end"))
+    check("点拍保留本行参数",segs[0]["params"]==dict(x=.4,size=64) and segs[0]["style"]=="D")
+
+
+def verify_studio(app):
+    print("\n[工作台] 逐句、拖动、波形与导出")
+    from types import SimpleNamespace as Point
+    import threading
+    import wave
+    from timeline import peaks
+    app.preview_stop()
+    app._pv_paused_at=None
+    app.video.set("")
+    app.stop_wave()
+    app.info=dict(w=852,h=480,fps=25.,dur=8.)
+    app.vertical.set(False)
+    app.offset.set("-.1")
+    app.pos_x.set(".5")
+    app.pos_y.set(".5")
+    app.size.set("44")
+    app.enter_dur.set("0.4")
+    app.lyrics_tab(1)
+    text="# 注释\n1.1 青空の下 @D @size=42\n4.1 こころ @B\n无时间"
+    app.lyric.replace("1.0","end-1c",text)
+    app.lyric.mark_set("insert","2.0")
+    app.commit_edit()
+    app.redraw_editor()
+    app.lyrics_tab(0)
+    app.update()
+    check("逐句排除注释并保留待点拍行",len(app.filtered)==3 and app.filtered[-1]["t0"] is None)
+    check("逐句显示偏移后时间、原文不变",any(app.listing.itemcget(k,"text")=="00:01.00"
+          for k in app.listing.find_all() if app.listing.type(k)=="text") and app.snapshot()["lyrics"]==text)
+    app.search_toggle(True)
+    app.filter.set("ここ")
+    check("过滤保留原文行号",len(app.filtered)==1 and app.filtered[0]["line"]==3)
+    app.search_toggle()
+    app.settings_tab(1)
+    app.settings_tab(0)
+    app._toggle_beat()
+    check("点拍面板切到原文",app.raw and bool(app.bf.winfo_manager()))
+    app._toggle_beat()
+    app.lyrics_tab(0)
+    app.seek(2.5)
+    app.step_frame(1)
+    check("逐帧步进与播放头一致",abs(app.playhead-2.54)<.0001 and app._pv_paused_at==app.playhead)
+    app.toggle_checker()
+    check("透明网格不改参数和字幕",app.checker and app._tiles.getpixel((0,0))!=app._tiles.getpixel((12,0))
+          and app._box and app.snapshot()["lyrics"]==text)
+    app.toggle_checker()
+    left,top,right,bottom=app._box
+    w,h=app.display_size()
+    x=(left+right+app.preview.winfo_width()-w)//2
+    y=(top+bottom+app.preview.winfo_height()-h)//2
+    app.drag_begin(Point(x=x,y=y))
+    e=Point(x=x+21,y=y-12)
+    app.drag_move(e)
+    app.drag_end(e)
+    params=app.segs[0]["params"]
+    check("画面拖动单句位置并保留字号",abs(params.get("x",0)-.5-21/w)<.0001
+          and abs(params.get("y",0)-.5+12/h)<.0001 and params["size"]==42 and not app.segs[1]["params"])
+    app.undo()
+    check("拖动整步撤销",app.snapshot()["lyrics"]==text)
+    app.split_clip()
+    check("播放头分割继承后缀",len(app.segs)==3 and app.segs[0]["text"]+app.segs[1]["text"]=="青空の下"
+          and app.segs[1]["style"]=="D" and app.segs[1]["params"]==dict(size=42) and app.segs[1]["t0"]==2.54)
+    app.undo()
+    check("分割撤销保留注释和未定时行",app.snapshot()["lyrics"]==text)
+    app.zoom_by(1)
+    app.scroll_track("moveto",0)
+    check("缩放时间轴后坐标可逆",app.span==8 and abs(app._tl_at(app._x(2.5))-2.5)<.001)
+    app.seek(2.)
+    y=(app.audio_y+app.rule_h)/2
+    app._tl_press(Point(x=app._x(2.),y=y))
+    app._tl_release(Point(x=app._x(2.3),y=y))
+    check("拖动色块扣回整体偏移",app.segs[0]["t0"]==1.3 and app.rows[0]["t0"]==1.4
+          and app.segs[1]["t0"]==4 and app.rows[0]["suffix"]==" @D @size=42")
+    app.undo()
+    with tempfile.TemporaryDirectory() as folder:
+        path=os.path.join(folder,"pulse.wav")
+        samples=np.zeros(16000,dtype="<i2")
+        samples[8800:8880]=20000
+        with wave.open(path,"wb") as f:
+            f.setparams((1,2,8000,len(samples),"NONE",""))
+            f.writeframes(samples.tobytes())
+        app.wave=peaks(G.find_tool("ffmpeg"),path,G.CREATE_NO_WINDOW,threading.Event())
+        check("本地解码 10ms 音频波形",len(app.wave)==200 and app.wave.argmax()==110)
+        app.align_clip()
+        check("本句自动对齐到邻近声音突增",app.segs[0]["t0"]==1.1 and app.segs[1]["t0"]==4.)
+        app.undo()
+        app.toggle_snap()
+        app._tl_press(Point(x=app._x(2.),y=y))
+        app._tl_release(Point(x=app._x(2.09),y=y))
+        check("吸附音频起点",app.segs[0]["t0"]==1.1)
+        app.toggle_snap()
+        app.undo()
+    app.stop_wave()
+    app.add_line()
+    check("新增行在原文定位",app.raw and app.lyric.get("insert linestart","insert").startswith("["))
+    app.undo()
+    app.lyrics_tab(0)
+    app.toggle_focus()
+    app.update_idletasks()
+    expanded=app.preview.winfo_width()
+    app.toggle_focus()
+    app.update_idletasks()
+    check("专注预览能还原三栏和时间轴",expanded>app.preview.winfo_width()
+          and len(app.body.panes())==3 and len(app.vpane.panes())==2)
+    check("导出独立窗口和快捷键",app.export_win.state()=="withdrawn" and app.btn_go.winfo_toplevel()==app.export_win
+          and all(app.bind(k) for k in ("<Control-e>","<Control-f>","<F11>")))
+    check("分钟换算正确进位",G.fmt_mmss(59.999)=="01:00.00")
+
+
+def verify_pen_defaults(app):
+    check("新工程直接使用 96px 行书",app.style.get()=="D" and app.size.get()=="96"
+          and app.font_path().endswith("ShokakiSarari.ttf") and app.natural.get()
+          and not app.params()["glow"] and not app.compat.winfo_manager()
+          and all(not s["style"] for s in app.segs))
+    check("三套笔迹卡片可见",list(app.pen_cards)==["日记","夏日","情绪"]
+          and all(w.winfo_ismapped() and w.photo.width()==76 for w in app.pen_cards.values()))
+
+
+def verify_pen_studio(app):
+    import editor
+    from unittest.mock import patch
+    print("\n[手写工作台] 笔程、墨色、循环与旧工程")
+    app.video.set("")
+    app._pv_paused_at=None
+    app._jump_to(2)
+    app.style.set("B")
+    app.commit_edit()
+    initial=app.snapshot()
+    styles=[]
+    for name in G.PENS:
+        app.pen_cards[name].invoke()
+        styles.append(render_one("だから僕は音楽を辞めた","D",dict(app.params(),size=96,vertical=False),
+                                 1920,420,t=2.6).tobytes())
+    check("三套实际出帧不同且不动歌词、时间与字号",len(set(styles))==3 and
+          app.snapshot()["lyrics"]==initial["lyrics"] and app.style.get()=="D"
+          and all(app.snapshot()["params"][k]==initial["params"][k]
+                  for k in ("size","offset","enter_dur","pos_x","pos_y","ink")))
+    for _ in styles:
+        app.undo()
+    check("三次撤销笔迹后旧风格仍可用",app.snapshot()==initial and bool(app.compat.winfo_manager()))
+    app.apply_pen("夏日")
+    app.write_on.set(False)
+    check("整字模式停用仅逐笔生效的入场控制",app.enter_input.instate(["disabled"]))
+    app.write_on.set(True)
+    p=dict(app.params(),size=96,y=.5,vertical=False,enter_dur=2.,exit_dur=0)
+    def frame(txt="だから僕は音楽を辞めた",t=2.6,**params):
+        return render_one(txt,"D",dict(p,**params),1600,360,t=t,t0=0,dur=3.2)
+    times=G.R._pen_schedule("あ僕、音楽を辞めた",(),.2,.246)
+    check("复杂汉字用时较长，标点后提笔",times[1][1]>times[0][1] and
+          times[3][0]-sum(times[2][:2])>times[1][0]-sum(times[0][:2]))
+    check("自然运笔不超整句时长且只有一个笔尖",
+          abs(sum(times[-1][:2])-(8*.2+.246))<1e-7 and
+          all(sum(a)<=b[0]+1e-7 for a,b in zip(times,times[1:])))
+    check("自然运笔改变中途动作但不改变最终字形",
+          frame(t=.94).tobytes()!=frame(t=.94,natural=False).tobytes()
+          and frame().tobytes()==frame(natural=False).tobytes())
+    dry=frame(dry=True)
+    G.R._D_DONE.clear()
+    G.R.stroke.dry_ink.cache_clear()
+    check("干笔有墨色变化且缓存重建后保持稳定",dry.tobytes()!=frame().tobytes()
+          and dry.tobytes()==frame(t=2.8,dry=True).tobytes())
+    check("40px 干笔不损害细线",frame(size=40,weight=250,dry=True).tobytes()==frame(size=40,weight=250).tobytes())
+    for mode in ("shadow","outline"):
+        ink=frame(edge=mode)
+        pixels=np.asarray(ink)
+        check(mode+" 增加可见暗部并保留透明背景",np.count_nonzero(
+              (pixels[:,:,3]>30)&(pixels[:,:,0]<90))>50 and not pixels[0,:,3].any()
+              and not pixels[:,0,3].any() and ink_of(ink)>ink_of(frame()))
+    check("笔迹和衬底同步淡出",ink_of(frame(t=3.19,edge="shadow",exit_dur=.5),20)==0)
+    check("竖排字距和倾斜作用到字形",
+          frame("音楽",vertical=True,gap=.22).tobytes()!=frame("音楽",vertical=True).tobytes()
+          and frame(shear=-.2).tobytes()!=frame().tobytes())
+    old=app.snapshot()["params"]
+    for k in editor.OLD_PEN:
+        del old[k]
+    app.validate_settings(old,editor.STYLE_KEYS)
+    check("旧工程保留匀速、柔光、无描边",not old["natural"] and old["texture"]=="柔光"
+          and old["edge"]=="无" and old["spacing"]=="1.5")
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path=os.path.join(folder,"pen.json")
+        app.edge.set("柔影")
+        app.shade.set("#142535")
+        app.opacity.set("81")
+        app.spacing.set("5")
+        app.apply_pen("情绪")
+        expected=app.project_data()
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=path):
+            app.save_project(True)
+        app.apply_pen("日记")
+        app.edge.set("无")
+        with patch.object(G.filedialog,"askopenfilename",return_value=path),patch.object(G.messagebox,"askyesnocancel",return_value=False):
+            app.open_project()
+        check("手写效果完整保存重开",app.project_data()==expected and app.params()["shade"]==(20,37,53)
+              and app.params()["opacity"]==.81 and app.params()["edge"]=="shadow" and app.params()["dry"])
+    app.offset.set("-.1")
+    app.lyric.replace("1.0","end-1c","0.3 かな\n0.9 音楽")
+    app.lyric.mark_set("insert","1.0")
+    app.redraw_editor()
+    app.loop_btn.invoke()
+    check("循环本句按实际偏移计算，止于下句起点",app.loop_bounds()==(.2,.8))
+    app.video.set(G.test_video())
+    app.info=G.probe_video(app.video.get())
+    app.muted=True
+    try:
+        app.preview_play()
+        until=time.monotonic()+4
+        first=app._pv_proc
+        while app._pv_proc is first and time.monotonic()<until:
+            app.update()
+            time.sleep(.025)
+        check("静音实际循环后保持同一句",first is not None and app._pv_proc not in (None,first)
+              and app._pv_playing and app.cur_idx==0 and app._pv_t0==.2)
+        app.loop_btn.invoke()
+        check("播放中可恢复连续播放",app._pv_playing and app._loop_range is None)
+    finally:
+        app.preview_stop()
+
+
+def verify_gallery(app):
+    import editor
+    import gallery
+    import style_bank
+    from pathlib import Path
+    from unittest.mock import patch
+    print("\n[风格库] 组合排版、动画、质感与工程")
+    app.video.set("")
+    app._pv_paused_at=None
+    app.info=dict(w=960,h=540,dur=10,fps=25)
+    app.kana.set(True)
+    app.lyric.replace("1.0","end-1c","0.1 薔薇が綺麗")
+    app._reparse()
+    app.font_popup()
+    menu=app._menu
+    tree=menu.winfo_children()[0]
+    until=time.monotonic()+1.
+    while not tree.set("1","coverage") and time.monotonic()<until:
+        app.update()
+        time.sleep(.005)
+    check("字体菜单按本句区分齐全和需要假名",tree.set("0","coverage")=="本句齐全" and
+          tree.set("1","coverage")=="需转假名")
+    menu.destroy()
+    app.offset.set(".2")
+    app.lyric.replace("1.0","end-1c","0.1 青空の下、风吹过\n4.0 旧样式 @B @size=54")
+    app.lyric.mark_set("insert","1.0")
+    app.redraw_editor()
+    app.commit_edit()
+    old=app.project_data()
+    win=app.show_gallery()
+    app.update_idletasks()
+    check("风格库九张实际缩略图和快捷键",len(win.cards)==9 and app.bind("<Control-g>")
+          and all(c.still.width()>150 for c,_,_ in win.cards.values()))
+    win.play("氛围")
+    check("悬停动画独立，不改工程",win.job is not None and app.project_data()==old)
+    win.choose("电影")
+    check("关闭图库清理动画",app.gallery is None and win.job is None)
+    check("套用电影风格保留时间位置和逐句样式",app.style.get()=="M" and app.segs[1]["style"]=="B"
+          and app.segs[1]["params"]=={"size":54} and app.project_data()["lyrics"]==old["lyrics"]
+          and all(old["params"][k]==app.snapshot()["params"][k] for k in ("size","pos_x","pos_y","offset")))
+    app.undo()
+    check("套用整组一步撤销",app.project_data()==old)
+    app.redo()
+    check("重做恢复组合样式与控件状态",app.collection.get()=="电影"
+          and not app.hand_controls.winfo_manager() and app.motion.get()=="淡入")
+    gallery_frames=[]
+    for name in style_bank.CARDS:
+        seg=gallery.sample(app,name)
+        frame=render_one(seg["text"],seg["style"],seg["params"],840,400,
+                         t=seg["params"]["enter_dur"]+.1,t0=0,dur=seg["dur"])
+        gallery_frames.append(frame)
+    check("七类风格都有不同的透明出帧",len({x.tobytes() for x in gallery_frames})==7
+          and all(ink_of(x)>100 and x.getpixel((0,0))[3]==0 for x in gallery_frames))
+    app.layout_choice.set("竖排")
+    app.motion.set("逐字")
+    app.texture.set("颗粒")
+    app.out_motion.set("墨散")
+    app.keyword.set("青空")
+    app.finish_edit()
+    mix=app.params()
+    check("宋体、竖排、逐字、颗粒、墨散自由组合",app.vertical.get() and mix["vertical"]
+          and mix["motion"]=="逐字" and mix["grain"] and mix["out_motion"]=="墨散"
+          and mix["font"].endswith("NotoSerifSC-VF.ttf"))
+    def sample(t=1.4,text="青空の下",**patches):
+        return render_one(text,"M",dict(mix,**patches),960,540,t=t,t0=0,dur=3.)
+    x,y,r,b=sample().getbbox()
+    check("竖排字形及关键词强调色",b-y>r-x and
+          np.any(np.asarray(sample(keyword="",grain=False))!=np.asarray(sample(grain=False))))
+    check("明确行尾覆盖仍走旧接口",G.prepare_segment(app.segs[1],"M",mix)["style"]=="B" and
+          "angle" not in G.prepare_segment(app.segs[1],"M",mix)["params"])
+    app.layout_choice.set("斜排")
+    check("斜排能从竖排切回，倾角改变出帧",not app.vertical.get() and app.params()["layout"]=="斜排"
+          and sample(vertical=False,layout="斜排",angle=18).tobytes()!=sample(vertical=False,layout="斜排",angle=-18).tobytes())
+    check("自由排版和强制换行行距",sample(vertical=False,layout="自由").tobytes()!=sample(vertical=False).tobytes()
+          and sample(vertical=False,text="青空\nの下",leading=1.1).getbbox()!=sample(vertical=False,text="青空\nの下",leading=1.8).getbbox())
+    mid=[sample(.25,motion=m,vertical=False,grain=False).tobytes() for m in style_bank.MOTIONS]
+    check("七种入场在中途均有独立表现",len(set(mid))==7)
+    check("入场时长可调，动画完成字面一致",
+          ink_of(sample(.24,motion="淡入",enter_dur=.35),180)>ink_of(sample(.24,motion="淡入",enter_dur=2.),180)
+          and len({sample(motion=m,vertical=False).tobytes() for m in style_bank.MOTIONS})==1)
+    check("退场可选淡出、墨散和切出",len({sample(2.79,out_motion=m).tobytes() for m in style_bank.EXITS})==3)
+    dust=sample(.38,motion="光尘")
+    G.R.composition._particles.cache_clear()
+    G.R.composition.grain.cache_clear()
+    check("光尘和颗粒重复定位不闪烁",dust.tobytes()==sample(.38,motion="光尘").tobytes()
+          and dust.tobytes()!=sample(.46,motion="光尘").tobytes())
+    app.apply_collection("动态文字")
+    import kana_fallback as kana
+    probe="窗外的风吹过，夏の空。だから僕は音楽を辞めた。海风吹过，我们明天再见。"
+    check("六款排印模板整句字形齐全",all(not kana.coverage(gallery.sample(app,n)["params"]["font"],probe)[1]
+          for n in style_bank.CARDS if n!="手写"))
+    font=str(Path(G.FONT_DIR)/"ShokakiSarari.ttf")
+    raw=dict(text="薔薇が綺麗",params=dict(font=font))
+    for code in ("D","M"):
+        r=G.prepare_segment(raw,code,app.params(),kana=True)
+        check(code+" 缺字同字体按词转假名，单句字体优先",r["text"]=="ばらがきれい" and r["params"]["font"]==font
+              and not r["missing"] and r["readings"]==("薔薇→ばら","綺麗→きれい") and raw["text"]=="薔薇が綺麗")
+    r=G.prepare_segment(raw,"M",app.params(),kana=False)
+    check("关闭转换保留原文并提示缺字",r["text"]==raw["text"] and r["missing"] and not r["readings"])
+    G.R._D_DONE.clear()
+    with patch.object(G.R,"_type_mask",wraps=G.R._type_mask) as mask:
+        render_one(raw["text"],"M",r["params"],840,400,t=2.,t0=0,dur=3.)
+        check("原字体缺字也不拼接第二款字体",{call.args[1] for call in mask.call_args_list}=={font})
+    check("特殊字符、换行不丢失，不重复前词",G._font_text("薔薇🌟\\n綺麗",font,True)==
+          ("ばら🌟\\nきれい",("薔薇→ばら","綺麗→きれい"),"🌟"))
+    app.kana.set(False)
+    app.apply_collection("电影")
+    check("切换风格尊重手动关闭的转假名设置",not app.kana.get())
+    app.kana.set(True)
+    app.apply_collection("夏日")
+    app.out_motion.set("墨散")
+    app.finish_edit()
+    pen=app.params()
+    check("手写加墨散仍保留逐笔书写",app.style.get()=="D" and pen["write_on"] and
+          render_one("だから僕は","D",pen,t=3.).tobytes()!=render_one("だから僕は","D",dict(pen,out_motion="淡出"),t=3.).tobytes())
+    legacy=app.snapshot()["params"]
+    for k in style_bank.DEFAULTS:
+        del legacy[k]
+    app.validate_settings(legacy,editor.STYLE_KEYS)
+    check("旧工程兼容原排版和笔迹参数",not legacy["multiline"] and legacy["arrangement"]=="横排"
+          and legacy["motion"]=="书写" and legacy["out_motion"]=="淡出")
+    app.apply_collection("电影")
+    app.layout_choice.set("竖排")
+    app.motion.set("逐字")
+    app.out_motion.set("墨散")
+    app.texture.set("颗粒")
+    app.finish_edit()
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path=str(Path(folder)/"mixed.json")
+        app.preset_path=Path(folder)/"mixed_presets.json"
+        expected=app.project_data()
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=path):
+            app.save_project(True)
+        app.preset_name.set("组合测试")
+        app.save_preset()
+        app.apply_collection("日记")
+        app.apply_preset()
+        check("组合风格可另存为预设",expected==app.project_data())
+        app.apply_collection("氛围")
+        with patch.object(G.filedialog,"askopenfilename",return_value=path),patch.object(G.messagebox,"askyesnocancel",return_value=False):
+            app.open_project()
+        check("JSON 重开还原组合和关键词",expected==app.project_data() and app.keyword.get()=="青空"
+              and app.layout_choice.get()=="竖排")
+        seg=gallery.sample(app,"氛围")
+        opts=dict(video="",segs=[seg],w=840,h=400,fps=10,start=0,end=1.6,style="M",
+                  params=seg["params"],font=seg["params"]["font"],out_dir=folder,name="光尘",formats=["png","prores"])
+        output=G.render_job(opts)
+        with Image.open(Path(output["png"])/"sub_0007.png") as im:
+            reference=render_one(seg["text"],"M",seg["params"],840,400,t=.6,t0=0,dur=seg["dur"])
+            check("光尘预览与 PNG 导出逐像素一致",im.tobytes()==reference.tobytes())
+        result=subprocess.check_output([G.find_tool("ffmpeg"),"-v","error","-ss","0.6",
+            "-i",output["prores"],"-frames:v","1","-pix_fmt","rgba","-f","rawvideo","-"],creationflags=G.CREATE_NO_WINDOW)
+        alpha=np.frombuffer(result,np.uint8)[3::4]
+        check("组合样式 ProRes 解码有字且背景透明",alpha.max()>40 and (alpha==0).mean()>.75)
+        line=dict(raw,style="M",t0=0.,dur=2.)
+        opts.update(segs=[line],kana=True,name="同字体",formats=["png"],end=.2,params=dict(motion="静态",size=56))
+        logs=[]
+        result=G.render_job(opts,on_log=logs.append)
+        ref=G.prepare_segment(line,"M",opts["params"],kana=True)
+        with Image.open(Path(result["png"])/"sub_0002.png") as im:
+            image=render_one(ref["text"],"M",ref["params"],840,400,t=.1,t0=0,dur=2.)
+            check("假名预览和导出逐像素一致，日志记录读音",im.tobytes()==image.tobytes()
+                  and ink_of(image)>100 and any("薔薇→ばら" in log for log in logs))
+
+
+# ---------------------------------------------------------------- 主流程
+def main():
+    print("=" * 62)
+    print("字幕工具 · 改完必跑的验收检查")
+    print("原则：不信代码，只信实际结果")
+    print("=" * 62)
+
+    # 顶层框架测试：语法与导入
+    print("\n[0/6] 导入与语法")
+    try:
+        import ast
+        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "theme.py", "style_bank.py", "gallery.py", "selftest.py"] + [os.path.join("scripts", x)
+                               for x in os.listdir("scripts") if x.endswith(".py")]:
+            ast.parse(open(f, encoding="utf-8").read())
+        ok("全部 .py 语法正确")
+    except Exception:
+        fail("语法检查", traceback.format_exc(limit=2))
+        return 1
+    # 用真实启动路径验证：python gui.py --smoke。
+    # 不能写 python -c "import gui" —— embeddable 的 ._pth 不会把脚本目录
+    # 放进 sys.path，那样测必然失败，等于什么都没验证。
+    try:
+        r = subprocess.run(
+            [sys.executable, "gui.py", "--smoke"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True, errors="replace",
+            env={k: v for k, v in os.environ.items()
+                 if k not in ("PYTHONPATH", "PYTHONHOME")},
+            timeout=120)
+        out = (r.stdout or "") + (r.stderr or "")
+        check("真实启动（gui.py --smoke）", r.returncode == 0 and "smoke ok" in out,
+              (out.strip().splitlines() or [""])[-1][:120])
+
+        import theme as _th
+        themed = ("palette= True" in out) and (_th.Palette.BG in out) and ("clam" in out)
+        check("主题在真实启动里生效（不是白色）", themed,
+              next((l for l in out.splitlines() if l.startswith("theme=")), "没有 theme 输出"))
+    except Exception:
+        fail("真实启动检查", traceback.format_exc(limit=2))
+    app = G.App(quiet=True)
+    stages = [("界面控件", lambda: verify_widgets(app)),
+              ("手写默认", lambda: verify_pen_defaults(app)),
+              ("参数链路", lambda: verify_params(app)),
+              ("歌词解析", verify_parse),
+              ("越界检测", verify_overrun),
+              ("出片管线", lambda: verify_render(app)),
+              ("边界情况", lambda: verify_edges(app)),
+              ("手写笔迹", lambda: verify_brush(app)),
+              ("跨字连笔", lambda: verify_cross_join(app)),
+              ("编辑与排版", lambda: verify_editor(app)),
+              ("工作台", lambda: verify_studio(app)),
+              ("手写工作台",lambda: verify_pen_studio(app)),
+              ("风格库",lambda: verify_gallery(app))]
+    timings = []
+    try:
+        for name, fn in stages:
+            t0 = time.time()
+            fn()
+            timings.append((name, time.time() - t0))
+    except Exception:
+        fail("检查过程异常中断", traceback.format_exc(limit=5))
+    finally:
+        try:
+            app.destroy()
+        except Exception:
+            pass
+
+    print("\n" + "=" * 62)
+    if timings:
+        print("各段耗时：")
+        longest = max((t for _, t in timings), default=0.1) or 0.1
+        for name, dt in timings:
+            bar = "#" * max(0, int(dt / longest * 30))
+            print(f"  {name:6} {dt:6.1f}s  {bar}")
+        print(f"  合计   {sum(t for _, t in timings):6.1f}s")
+        print()
+    print(f"通过 {len(PASSES)} 项，失败 {len(FAILS)} 项")
+    if FAILS:
+        print("\n失败清单：")
+        for name, detail in FAILS:
+            print(f"  ✗ {name}" + (f"  —— {detail}" if detail else ""))
+        print("\n这些必须修完再交付。")
+        return 1
+    print("全部通过。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

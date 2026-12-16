@@ -1,0 +1,15 @@
+# ==== 运行环境（体积大，不进仓库，按 README 说明准备）====
+python/
+ffmpeg.exe
+assets/fonts/
+
+# ==== 本地生成物 / 测试样张 ====
+验收样张/
+透明层排查/
+saves/
+音辞.json
+Astra提示词_手写体与功能升级.txt
+
+# ==== Python 缓存 ====
+__pycache__/
+*.pyc

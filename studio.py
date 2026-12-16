@@ -1,0 +1,928 @@
+"""字幕工作台。编辑命令在 editor，音视频与出片由 gui 提供。"""
+import tkinter as tk
+from tkinter import ttk
+from PIL import Image, ImageDraw, ImageTk
+import theme
+import style_bank
+from gallery import Gallery
+from theme import Palette as P
+from timeline import TimelineMixin
+
+FONT = ("Microsoft YaHei UI", -14)
+MONO = ("Consolas", -14)
+SELECT = "#332e47"
+
+
+def row(parent, pad=0, gap=0, side="top"):
+    f = ttk.Frame(parent)
+    f.pack(side=side, fill="x", padx=pad, pady=gap)
+    return f
+
+
+def divider(parent, gap=0):
+    tk.Frame(parent, bg=P.BORDER, height=1).pack(fill="x", pady=gap)
+
+
+def label(parent, text, **kw):
+    w = ttk.Label(parent, text=text, **kw)
+    w.pack(side="left")
+    return w
+
+
+def button(parent, text, command, icon=None, side="left", primary=False, **kw):
+    if icon:
+        kw.update(image=parent._root().icons[icon], compound="left")
+        if text:
+            text = "  " + text
+    b = ttk.Button(parent, text=text, command=command, width=0,
+                   style="Accent.TButton" if primary else "Ghost.TButton", **kw)
+    b.pack(side=side, padx=2)
+    return b
+
+
+def icons(app):
+    # 独立于系统图标字体，4 倍抗锯齿
+    result = {}
+    for name in ("logo search plus minus fit grid undo redo export play pause prev next "
+                 "back forward split snap align beat sound mute down right").split():
+        im = Image.new("RGBA",(96,96))
+        d = ImageDraw.Draw(im)
+        fg = P.ACCENT if name=="logo" else P.FG
+        def line(*pts):
+            d.line([int(v*4) for v in pts],fill=fg,width=7,joint="curve")
+        def fill(*pts):
+            d.polygon([int(v*4) for v in pts],fill=fg)
+        if name=="logo":
+            for x in (5,9,18,22):
+                line(x,3,x-4,21)
+            for y in (5,12,19):
+                line(5-y/5,y,22-y/5,y)
+        elif name=="search":
+            d.ellipse((11,10,67,66),outline=fg,width=7)
+            line(15,15,22,22)
+        elif name in ("plus","minus"):
+            line(3,12,21,12)
+            if name=="plus":
+                line(12,3,12,21)
+        elif name=="fit":
+            for x in (3,21):
+                for y in (3,21):
+                    line(x,12+(y-12)/3,x,y,12+(x-12)/3,y)
+        elif name=="grid":
+            d.rectangle((8,8,88,88),outline=fg,width=6)
+            for x in range(4):
+                for y in range(4):
+                    if (x+y)%2:
+                        d.rectangle((8+x*20,8+y*20,28+x*20,28+y*20),fill=fg)
+        elif name in ("undo","redo"):
+            line(9,3,3,9,9,15)
+            line(3,9,15,9)
+            d.arc((33,33,85,83),270,90,fill=fg,width=7)
+            line(15,20,9,20)
+            if name=="redo":
+                im=im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        elif name=="export":
+            line(6,9,12,3,18,9)
+            line(12,3,12,15)
+            line(3,14,3,21,21,21,21,14)
+        elif name=="pause":
+            for x in (6,15):
+                d.rectangle((x*4,11,x*4+14,84),fill=fg)
+        elif name in ("play","prev","next","back","forward"):
+            fill(6,3,20,12,6,21)
+            if name in ("prev","next"):
+                line(21,3,21,21)
+            if name in ("prev","back"):
+                im=im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        elif name=="split":
+            for x in (5,19):
+                d.ellipse((x*4-13,60,x*4+13,86),outline=fg,width=6)
+                line(x,3,12+(12-x)*.7,16)
+        elif name=="snap":
+            d.arc((12,9,84,81),180,360,fill=fg,width=8)
+            for x in (3,21):
+                line(x,11,x,21,12+(x-12)*.5,21,12+(x-12)*.5,14)
+        elif name=="align":
+            for x,h in ((3,3),(8,7),(13,10),(18,5),(22,2)):
+                line(x,12-h,x,12+h)
+        elif name=="beat":
+            line(2,21,9,3,15,3,22,21,2,21)
+            line(10,18,18,7)
+        elif name in ("sound","mute"):
+            line(2,9,6,9,12,4,12,20,6,15,2,15,2,9)
+            if name=="sound":
+                for r in (7,11):
+                    d.arc((44-r*4,48-r*4,44+r*4,48+r*4),313,47,fill=fg,width=6)
+            else:
+                line(16,9,22,15)
+                line(22,9,16,15)
+        else:
+            line(6,9,12,15,18,9)
+            if name=="right":
+                im=im.transpose(Image.Transpose.ROTATE_90)
+        size = {"play":24,"pause":24,"logo":30,"back":15,"forward":15}.get(name,18)
+        result[name]=ImageTk.PhotoImage(im.resize((size,size),Image.LANCZOS),master=app)
+    for key,color,x in (("off","#474854",4),("on",P.ACCENT,76)):
+        im=Image.new("RGBA",(156,84))
+        d=ImageDraw.Draw(im)
+        d.rounded_rectangle((0,0,155,83),radius=42,fill=color)
+        d.ellipse((x+4,8,x+71,75),fill="#faf9ff")
+        result[key]=ImageTk.PhotoImage(im.resize((39,21),Image.LANCZOS),master=app)
+    return result
+
+
+class Segments(ttk.Combobox):
+    """同一个选择器支持点击分段和键盘选择。"""
+    def __init__(self,parent,var,choices):
+        super().__init__(parent,values=list(choices),textvariable=var,state="readonly",width=5)
+        self.pack(side="left",expand=True,fill="x")
+        cells = {}
+        def paint(*_):
+            for key,cell in cells.items():
+                on = key==var.get()
+                cell.configure(bg="#514575" if on else P.CARD_HI,
+                               highlightbackground=P.ACCENT if on else P.BORDER)
+        for i,key in enumerate(choices):
+            cell = cells[key] = tk.Label(self,text=key,font=FONT,fg=P.FG,cursor="hand2",
+                                          highlightthickness=1,bd=0)
+            cell.place(relx=i/len(choices),relwidth=1/len(choices),relheight=1)
+            cell.bind("<Button-1>",lambda e,k=key: var.set(k))
+        var.trace_add("write",paint)
+        paint()
+
+
+class StudioMixin(TimelineMixin):
+    def build_studio(self,api):
+        self.api=api
+        theme.apply(self)
+        self._P=P
+        self.icons=icons(self)
+        self.playhead=0.
+        self.checker=False
+        self.focus_view=False
+        self._drag=None
+        self.muted=False
+        self.zoom_view=tk.StringVar(value="适应")
+        self.lead=tk.StringVar(value="0.15")
+        self.project_title=tk.StringVar(value="未命名工程")
+        self._header()
+        divider(self)
+        self.vpane=ttk.PanedWindow(self,orient="vertical")
+        self.vpane.pack(expand=True,fill="both")
+        self.body=ttk.PanedWindow(self.vpane,orient="horizontal")
+        self.tracks=ttk.Frame(self.vpane)
+        self.vpane.add(self.body,weight=3)
+        self.vpane.add(self.tracks,weight=1)
+        self.left,self.stage,self.right=[ttk.Frame(self.body) for _ in range(3)]
+        for panel,weight in zip((self.left,self.stage,self.right),(1,4,1)):
+            self.body.add(panel,weight=weight)
+        self._lyrics()
+        self._monitor()
+        self._settings()
+        self.build_tracks()
+        self._export_dialog()
+        self.log("工作台已就绪    F1 查看快捷键")
+        self.bind("<Control-e>",lambda e:self.show_export())
+        self.bind("<Control-f>",lambda e:self.search_toggle(True))
+        self.bind("<F11>",lambda e:self.toggle_focus())
+        self.bind("<Destroy>",lambda e:self.stop_wave() if e.widget==self else None,add="+")
+
+    def _init_sash(self):
+        w,h=self.body.winfo_width(),self.vpane.winfo_height()
+        if w<100 or self.focus_view:
+            return
+        self.body.sashpos(0,max(230,int(w*.21)))
+        self.body.sashpos(1,w-max(312,int(w*.235)))
+        self.vpane.sashpos(0,h-max(180,int(h*.29)))
+        if bool(self.position_frame.winfo_manager()) != (h>=895):
+            self.fold_position()
+        if h>=895 and not self.log_visible:
+            self._toggle_log()
+        self.refresh_preview()
+
+    def _header(self):
+        top=row(self,14,5)
+        label(top,"  字幕工具     ",image=self.icons["logo"],compound="left",style="Brand.TLabel")
+        for title,items in [
+            ("文件",[("打开工程","Ctrl+O",self.open_project),("保存工程","Ctrl+S",self.save_project),
+                    ("另存为","Ctrl+Shift+S",lambda:self.save_project(True)),("选择视频","",self.pick_video),
+                    ("导入歌词","",self.import_txt),("导出","Ctrl+E",self.show_export)]),
+            ("编辑",[("撤销","Ctrl+Z",self.undo),("重做","Ctrl+Y",self.redo),
+                    ("查找歌词","Ctrl+F",lambda:self.search_toggle(True)),("校验歌词","",self.validate_only)]),
+            ("视图",[("专注预览","F11",self.toggle_focus),("透明网格","",self.toggle_checker),
+                    ("重画预览","",self.refresh_preview),("显示或隐藏日志","",self._toggle_log),
+                    ("恢复布局","",self._init_sash)])]:
+            menu=tk.Menu(top,tearoff=0,bg=P.CARD_HI,fg=P.FG,activebackground=P.ACCENT_D,
+                         activeforeground=P.FG,font=FONT)
+            for name,key,fn in items:
+                menu.add_command(label=name,accelerator=key,command=fn)
+            b=button(top,title,None)
+            b.configure(command=lambda w=b,m=menu:m.tk_popup(w.winfo_rootx(),w.winfo_rooty()+w.winfo_height()))
+        button(top,"帮助",self.show_help)
+        button(top,"",self.undo,"undo")
+        button(top,"",self.redo,"redo")
+        button(top,"导出",self.show_export,"export","right",True)
+        self.title_btn=button(top,"",self.open_project,textvariable=self.project_title)
+        self.title_btn.pack_forget()
+        self.title_btn.place(relx=.52,rely=.5,anchor="center",relwidth=.19)
+        button(top,"选择视频",self.pick_video,side="right")
+
+    def _tabs(self,parent,names,callback):
+        f=row(parent,10)
+        tabs=[]
+        def switch(i):
+            if callback(i) is False:
+                return
+            for j,(text,bar) in enumerate(tabs):
+                text.configure(fg=P.ACCENT if j==i else P.FG_DIM)
+                bar.configure(bg=P.ACCENT if j==i else P.CARD)
+        for i,name in enumerate(names):
+            col=ttk.Frame(f)
+            col.pack(side="left",padx=(2,20))
+            text=tk.Label(col,text=name,bg=P.CARD,font=(FONT[0],-15,"bold"),cursor="hand2",padx=6,pady=9)
+            text.pack()
+            bar=tk.Frame(col,height=3)
+            bar.pack(fill="x")
+            tabs.append((text,bar))
+            for widget in (text,bar):
+                widget.bind("<Button-1>",lambda e,j=i:switch(j))
+        divider(parent)
+        return f,switch
+
+    def _lyrics(self):
+        self.filter=tk.StringVar()
+        self.rows=[]
+        def show(idx):
+            if self.beat_mode and not idx:
+                return False
+            self.raw=bool(idx)
+            (self.lyric if idx else self.list_frame).tkraise()
+            if idx:
+                self.lyric.tag_remove("sel","1.0","end")
+                self.lyric.see("insert")
+            elif hasattr(self,"_line"):
+                self._reparse()
+                self.draw_rows(True)
+        f,self.lyrics_tab=self._tabs(self.left,["逐句","原文"],show)
+        button(f,"",self.add_line,"plus","right")
+        button(f,"",self.search_toggle,"search","right")
+        self.searchbar=ttk.Frame(self.left)
+        self.searchbox=ttk.Entry(self.searchbar,textvariable=self.filter)
+        self.searchbox.pack(fill="x",expand=True,side="left")
+        self.searchbox.bind("<Escape>",lambda e:self.search_toggle())
+        self.filter.trace_add("write",lambda *_:self.draw_rows())
+        foot=row(self.left,7,8,side="bottom")
+        button(foot,"点拍",self._toggle_beat,"beat")
+        ttk.Spinbox(foot,textvariable=self.offset,from_=-3600,to=3600,increment=.05,
+                    format="%.2f",width=6).pack(side="right")
+        ttk.Label(foot,text="偏移 (秒)  ",style="Hint.TLabel").pack(side="right")
+        self.bf=ttk.Frame(self.left)
+        f=row(self.bf,6)
+        self.btn_play=button(f,"播放",self.audio_toggle)
+        button(f,"本句",self.beat_play_here)
+        self.btn_beat=button(f,"开始点拍",self.beat_toggle)
+        for b in f.winfo_children():
+            b.configure(padding=(4,5))
+        f=row(self.bf,12,4)
+        label(f,"提前量 (秒) ")
+        ttk.Entry(f,width=6,textvariable=self.lead).pack(side="right")
+        for var in (self.pos_txt,self.beat_txt):
+            ttk.Label(self.bf,textvariable=var,style="Hint.TLabel",wraplength=210).pack(anchor="w",padx=12)
+        self.stack=ttk.Frame(self.left)
+        self.stack.pack(fill="both",expand=True)
+        self.stack.columnconfigure(0,weight=1)
+        self.stack.rowconfigure(0,weight=1)
+        self.list_frame=ttk.Frame(self.stack)
+        self.list_frame.grid(row=0,column=0,sticky="nsew")
+        self.listing=c=tk.Canvas(self.list_frame,width=1,height=1,bg=P.BG,highlightthickness=0,
+                                 cursor="hand2",yscrollincrement=12)
+        bar=ttk.Scrollbar(self.list_frame,command=c.yview)
+        c.configure(yscrollcommand=bar.set)
+        c.pack(side="left",expand=True,fill="both")
+        bar.pack(side="right",fill="y")
+        c.bind("<Configure>",lambda e:self.draw_rows())
+        c.bind("<MouseWheel>",lambda e:c.yview_scroll(-int(e.delta/40),"units"))
+        c.bind("<Button-1>",self.pick_row)
+        c.bind("<Double-1>",lambda e:self.pick_row(e,True))
+        self.lyric=self.api.DarkText(self.stack,width=1,height=1,wrap="char",font=FONT,
+                    bg=P.CARD,fg=P.FG,insertbackground=P.ACCENT,selectbackground=P.ACCENT_D,
+                    selectforeground=P.FG,relief="flat",padx=12,pady=10,spacing3=7,undo=False)
+        self.lyric.grid(row=0,column=0,sticky="nsew")
+        self.lyric.text.bind("<Button-1>",lambda e:self.pause_for_edit(),add="+")
+        self.lyrics_tab(0)
+
+    def pause_for_edit(self):
+        if self._pv_playing:
+            self.preview_stop()
+            self.refresh_preview()
+
+    def draw_rows(self,follow=False):
+        c=self.listing
+        w=c.winfo_width()
+        c.delete("all")
+        query=self.filter.get().casefold()
+        self.filtered=[r for r in self.rows if query in r["text"].casefold()]
+        total=58*len(self.filtered)
+        c.configure(scrollregion=(0,0,w,total))
+        if not total:
+            c.create_text(18,24,anchor="w",text="没有匹配的歌词" if query else "点击 + 添加歌词",fill=P.FG_DIM,font=FONT)
+        offset=self.offset_value()
+        for i,r in enumerate(self.filtered):
+            y=i*58
+            hot=r["line"]==getattr(self,"_line",0)
+            if hot:
+                c.create_rectangle(0,y,w,y+58,fill=SELECT,width=0)
+                c.create_rectangle(0,y,4,y+58,fill=P.ACCENT,width=0)
+                if follow and (y<c.canvasy(0) or y+58>c.canvasy(c.winfo_height())):
+                    c.yview_moveto(max(0,y-58)/total)
+            t=r["t0"]
+            stamp="待点拍"
+            if t is not None:
+                t+=offset
+                stamp=("−" if t<0 else "")+self.api.fmt_mmss(abs(t))
+            c.create_text(18,y+16,text=stamp,
+                          anchor="w",font=MONO,fill=P.ACCENT if hot else P.FG_DIM)
+            if r["style"] and r["style"]!="D":
+                c.create_text(w-12,y+16,text=r["style"],fill=P.ACCENT,font=MONO,anchor="e")
+            text=r["text"]
+            limit=max(3,(w-24)//16)
+            if len(text)>limit:
+                text=text[:limit-1]+"…"
+            c.create_text(18,y+38,text=text,anchor="w",fill=P.FG,font=(FONT[0],-16))
+            c.create_line(12,y+57,w-4,y+57,fill=P.BORDER)
+
+    def pick_row(self,e,edit=False):
+        i=int(self.listing.canvasy(e.y)//58)
+        if self.beat_mode or not 0<=i<len(self.filtered):
+            return
+        self.preview_stop()
+        self._pv_paused_at=None
+        self._jump_to(self.filtered[i]["line"])
+        self.redraw_editor()
+        if edit:
+            self.lyrics_tab(1)
+            self.lyric.tag_remove("sel","1.0","end")
+            self.lyric.mark_set("insert",f"{self._line}.end")
+            self.lyric.text.focus_set()
+
+    def search_toggle(self,force=False):
+        if self.beat_mode:
+            return
+        if self.focus_view:
+            self.toggle_focus()
+        if self.searchbar.winfo_manager() and not force:
+            self.searchbar.pack_forget()
+            self.filter.set("")
+        else:
+            self.lyrics_tab(0)
+            self.searchbar.pack(before=self.stack,fill="x",padx=10,pady=5)
+            self.searchbox.focus_set()
+
+    def add_line(self):
+        if self.beat_mode:
+            return
+        self.preview_stop()
+        self._pv_paused_at=None
+        self.lyrics_tab(1)
+        self.filter.set("")
+        self.commit_edit()
+        idx=self.lyric.index("insert linestart")
+        t=self.playhead-self.offset_value()
+        self.lyric.insert(idx+" lineend","\n["+self.api.fmt_mmss(max(0,t))+"] ")
+        self.lyric.mark_set("insert",idx+" +1 lines lineend")
+        self.lyric.tag_remove("sel","1.0","end")
+        self.lyric.see("insert")
+        self.lyric.text.focus_set()
+
+    def _toggle_beat(self):
+        if self.show_beat.get():
+            if self.beat_mode:
+                self.beat_end()
+            self.bf.pack_forget()
+        else:
+            self.lyrics_tab(1)
+            self.bf.pack(side="bottom",before=self.stack,fill="x")
+        self.show_beat.set(not self.show_beat.get())
+
+    def _monitor(self):
+        f=row(self.stage,10,6)
+        label(f,"  预览   ",font=(FONT[0],-15))
+        meta=label(f,"",textvariable=self.meta_txt,style="Hint.TLabel",cursor="hand2")
+        meta.pack_forget()
+        meta.bind("<Button-1>",lambda e:self.material_info())
+        button(f,"",self.toggle_focus,"fit","right")
+        self.grid_btn=button(f,"",self.toggle_checker,"grid","right")
+        self.loop_btn=ttk.Checkbutton(f,text=" 循环本句",variable=self.loop_line,
+                                     command=self.change_loop,style="Custom.TCheckbutton")
+        self.loop_btn.pack(side="right",padx=7)
+        cb=ttk.Combobox(f,width=5,values=["适应","50%","100%","150%"],state="readonly",
+                        textvariable=self.zoom_view)
+        cb.pack(side="right",padx=4)
+        meta.pack(side="left",fill="x",expand=True)
+        cb.bind("<<ComboboxSelected>>",lambda e:self.resize_monitor())
+        divider(self.stage)
+        f=row(self.stage,9,7,side="bottom")
+        self.clock=tk.StringVar()
+        clock=label(f,"",textvariable=self.clock,foreground=P.ACCENT,font=MONO)
+        self.sound_btn=button(f,"",self.toggle_mute,"sound","right")
+        controls=ttk.Frame(f)
+        def layout(e):
+            controls.place(relx=.5 if e.width>540 else .62,rely=.5,anchor="center")
+            clock.configure(font=("Consolas",-14 if e.width>540 else -11))
+        f.bind("<Configure>",layout)
+        for name,cmd in (("prev",lambda:self.step(-1)),("back",lambda:self.step_frame(-1)),
+                         ("play",self.preview_toggle),("forward",lambda:self.step_frame(1)),
+                         ("next",lambda:self.step(1))):
+            b=button(controls,"",cmd,name)
+            if name=="play":
+                self.btn_playprev=b
+        self.preview=tk.Label(self.stage,bg=P.INK,bd=0,highlightthickness=0,width=1,height=1)
+        self.preview.pack(fill="both",expand=True,padx=4)
+        self.preview.bind("<Button-1>",self.drag_begin)
+        self.preview.bind("<B1-Motion>",self.drag_move)
+        self.preview.bind("<ButtonRelease-1>",self.drag_end)
+        self.preview.bind("<Motion>",lambda e:self.preview.configure(cursor="fleur" if self.hit(e) else ""))
+        self._box=None
+        self._tiles=None
+
+    def material_info(self):
+        win=tk.Toplevel(self)
+        win.title("视频素材")
+        win.configure(bg=P.BG)
+        win.transient(self)
+        label(row(win,16,12),"",textvariable=self.meta_txt)
+        entry=ttk.Entry(win,width=62)
+        entry.insert(0,self.video.get())
+        entry.pack(padx=16,fill="x")
+        def load():
+            import os
+            path=entry.get().strip().strip('"')
+            if os.path.isfile(path):
+                win.destroy()
+                self.load_video(path)
+            else:
+                self.api.messagebox.showwarning("找不到视频","请检查素材路径",parent=win)
+        r=row(win,16,12)
+        button(r,"载入",load,side="right",primary=True)
+        button(r,"浏览",lambda:(win.destroy(),self.pick_video()),side="right")
+        entry.bind("<Return>",lambda e:load())
+        win.bind("<Escape>",lambda e:win.destroy())
+
+    def toggle_focus(self):
+        if self.focus_view:
+            self.vpane.add(self.tracks,weight=1)
+            self.body.insert(0,self.left,weight=1)
+            self.body.add(self.right,weight=1)
+            self.update_idletasks()
+            a,b,c=self._layout
+            self.vpane.sashpos(0,a)
+            self.body.sashpos(0,b)
+            self.body.sashpos(1,c)
+        else:
+            self._layout=self.vpane.sashpos(0),self.body.sashpos(0),self.body.sashpos(1)
+            self.vpane.forget(self.tracks)
+            self.body.forget(self.left)
+            self.body.forget(self.right)
+        self.focus_view=not self.focus_view
+        self.resize_monitor()
+
+    def toggle_checker(self):
+        self.checker=not self.checker
+        self.grid_btn.configure(style="TButton" if self.checker else "Ghost.TButton")
+        self.refresh_preview()
+
+    def toggle_mute(self):
+        playing=self._pv_playing
+        if playing:
+            self.preview_stop()
+        self.muted=not self.muted
+        self.sound_btn.configure(image=self.icons["mute" if self.muted else "sound"])
+        if playing:
+            self.preview_toggle()
+
+    def resize_monitor(self):
+        if self._pv_playing:
+            self.preview_stop()
+        self._on_resize()
+
+    def display_size(self):
+        w,h=self.info["w"],self.info["h"]
+        z=self.zoom_view.get()
+        scale=min(self.preview.winfo_width()/w,self.preview.winfo_height()/h) if z=="适应" else float(z[:-1])/100
+        scale=min(scale,4096/max(w,h))  # 仅限制预览缓冲区
+        return max(2,int(w*scale)),max(2,int(h*scale))
+
+    def display_frame(self,bg,overlay):
+        size=self.display_size()
+        if self.checker:
+            if self._tiles is None or self._tiles.size!=size:
+                a=Image.new("RGB",(24,24),"#393a42")
+                a.paste("#52535b",(0,0,12,12))
+                a.paste("#52535b",(12,12,24,24))
+                while a.width<size[0] or a.height<size[1]:
+                    w,h=a.size
+                    b=Image.new("RGB",(w*2,h*2))
+                    for x in (0,w):
+                        for y in (0,h):
+                            b.paste(a,(x,y))
+                    a=b
+                self._tiles=a.crop((0,0,*size))
+            base=self._tiles.copy()
+        elif bg is not None:
+            base=bg.convert("RGB").resize(size,Image.Resampling.BILINEAR if self._pv_playing else Image.LANCZOS)
+        else:
+            base=Image.new("RGB",size,"#20232e")
+        ink=overlay.resize(size,Image.Resampling.BILINEAR if self._pv_playing else Image.LANCZOS)
+        self._box=ink.getbbox()
+        if not self._pv_playing:
+            self._layers=base,ink
+        self.put_image(Image.alpha_composite(base.convert("RGBA"),ink).convert("RGB"))
+
+    def put_image(self,im):
+        self._photo=ImageTk.PhotoImage(im,master=self)
+        self.preview.configure(image=self._photo,text="")
+
+    def hit(self,e):
+        if self._pv_playing or not self._box or self.beat_mode or not self.segs:
+            return False
+        w,h=self._layers[0].size
+        x=e.x-(self.preview.winfo_width()-w)/2
+        y=e.y-(self.preview.winfo_height()-h)/2
+        l,t,r,b=self._box
+        return l-6<=x<=r+6 and t-6<=y<=b+6
+
+    def drag_begin(self,e):
+        if self.hit(e):
+            sg=self.segs[self.cur_idx]
+            if sg["_line"]!=self._line or sum(s["t0"]<=self.playhead<s["t0"]+s["dur"] for s in self.segs)!=1:
+                self.status.set("请在只有本句的画面上拖动字幕")
+                return
+            p={**self.params(),**sg["params"]}
+            self._drag=e.x,e.y,p["x"],p["y"],self._line
+
+    def drag_move(self,e):
+        if self._drag:
+            x,y,_,_,_=self._drag
+            base,ink=self._layers
+            out=base.copy()
+            out.paste(ink,(e.x-x,e.y-y),ink)
+            self.put_image(out)
+
+    def drag_end(self,e):
+        if self._drag:
+            x,y,px,py,line=self._drag
+            self._drag=None
+            if self._line!=line or self._pv_playing or abs(e.x-x)+abs(e.y-y)<3:
+                self.refresh_preview()
+                return
+            w,h=self._layers[0].size
+            for key,v in (("x",px+(e.x-x)/w),("y",py+(e.y-y)/h)):
+                self.line_fields[key].set(f"{min(1,max(0,v)):.4f}")
+            self.apply_line()
+
+    gallery=None
+
+    def show_gallery(self):
+        if self.beat_mode:
+            self.status.set("请先结束点拍")
+            return
+        if self.gallery is not None:
+            self.gallery.lift()
+            return self.gallery
+        self.pause_for_edit()
+        self.gallery=Gallery(self)
+        return self.gallery
+
+    def change_layout(self,event=None):
+        name=self.layout_choice.get()
+        self.vertical.set(name=="竖排")
+        self.arrangement.set("横排" if name=="竖排" else name)
+        self.multiline.set(True)
+        self.finish_edit()
+
+    def _pen_cards(self,parent):
+        """用本地实际字形生成三张小样。点击整组替换笔迹，保留项目排版。"""
+        import os
+        f=self.pen_panel=row(parent,gap=(0,5))
+        self.pen_cards={}
+        font=self.api.R.resolve_font(os.path.join(self.api.FONT_DIR,"ShokakiSarari.ttf"))
+        ctx=self.api.R.Ctx(224,104,25,font)
+        for name,pen in self.api.PENS.items():
+            example=Image.new("RGBA",(224,104))
+            params=dict(self.api.HAND_STYLES[pen["hand_style"]],font=font,size=49,y=.52,
+                        gap=float(pen["spacing"])/100,shear=float(pen["slant"])/100,
+                        cross_join=pen["cross_join"],glow=False,dry=pen["texture"]=="干笔",
+                        **self.api.THICKNESS[pen["thickness"]])
+            self.api.R.style_D(example,2.,0.,3.,"あの夏",params,ctx)
+            bounds=example.getbbox()
+            if bounds:
+                example=example.crop(bounds)
+            example.thumbnail((76,32),Image.LANCZOS)
+            tile=Image.new("RGBA",(76,36))
+            tile.alpha_composite(example,((76-example.width)//2,(36-example.height)//2))
+            thumb=ImageTk.PhotoImage(tile,master=self)
+            card=tk.Button(f,text=name,image=thumb,compound="top",command=lambda n=name:self.apply_pen(n),
+                           relief="flat",bg=P.CARD_HI,fg=P.FG,activebackground=P.ACCENT_D,
+                           activeforeground=P.FG,cursor="hand2",font=(FONT[0],-13),bd=0,pady=3)
+            card.photo=thumb
+            card.pack(side="left",expand=True,fill="x",padx=2)
+            self.pen_cards[name]=card
+        def update(*_):
+            for name,card in self.pen_cards.items():
+                pen=self.api.PENS[name]
+                match=(self.style.get()=="D" and self.font_label.get()==self.api.HAND_FONT
+                       and self.write_on.get() and self.natural.get()
+                       and all(getattr(self,key).get()==value for key,value in pen.items()))
+                card.configure(bg=SELECT if match else P.CARD_HI,fg=P.ACCENT if match else P.FG)
+        for key in (*next(iter(self.api.PENS.values())),"style","font_label","write_on","natural"):
+            getattr(self,key).trace_add("write",update)
+        update()
+
+    def _settings(self):
+        f,self.settings_tab=self._tabs(self.right,["样式","本句"],lambda i:panels[i].tkraise())
+        self.logframe=ttk.Frame(self.right)
+        self.logbox=self.api.DarkText(self.logframe,width=1,height=3,wrap="char",bg=P.INK,fg=P.FG_DIM,
+                                      font=MONO,relief="flat",padx=8,pady=5,state="disabled")
+        self.logbox.pack(expand=True,fill="both")
+        self.log_visible=False
+        self.inside=ttk.Frame(self.right)
+        self.inside.pack(fill="both",expand=True)
+        self.inside.columnconfigure(0,weight=1)
+        self.inside.rowconfigure(0,weight=1)
+        panels=[ttk.Frame(self.inside) for _ in range(2)]
+        for panel in panels:
+            panel.grid(row=0,column=0,sticky="nsew")
+        self.settings_tab(0)
+        self.line_title=tk.StringVar()
+        self.line_fields={}
+        f=row(panels[1],16,14)
+        label(f,"",textvariable=self.line_title,foreground=P.ACCENT)
+        for key,title in [("x","横向位置    0 – 1"),("y","纵向位置    0 – 1"),("size","字号    8 – 400 px")]:
+            f=row(panels[1],16,6)
+            label(f,title)
+            v=self.line_fields[key]=tk.StringVar()
+            entry=ttk.Entry(f,textvariable=v,width=10)
+            entry.pack(side="right")
+            entry.bind("<Return>",lambda e:self.apply_line())
+        f=row(panels[1],14,12)
+        button(f,"应用到本句",self.apply_line,primary=True)
+        button(f,"恢复全局",self.reset_line)
+        ttk.Label(panels[1],text="也可以暂停后，直接在预览里拖动字幕。",wraplength=250,
+                  style="Hint.TLabel").pack(anchor="w",padx=16)
+        c=self.inspector=tk.Canvas(panels[0],bg=P.CARD,highlightthickness=0,width=1,height=1)
+        sb=ttk.Scrollbar(panels[0],command=c.yview)
+        sb.pack(side="right",fill="y")
+        c.pack(expand=True,fill="both")
+        c.configure(yscrollcommand=sb.set,yscrollincrement=18)
+        sf=ttk.Frame(c,padding=(16,9,9,12))
+        window=c.create_window(0,0,window=sf,anchor="nw")
+        sf.bind("<Configure>",lambda e:c.configure(scrollregion=c.bbox("all")))
+        c.bind("<Configure>",lambda e:c.itemconfigure(window,width=e.width))
+        def roll(e):
+            if str(e.widget).startswith(str(c)+".") or e.widget==c:
+                c.yview_scroll(-int(e.delta/40),"units")
+        c.bind("<MouseWheel>",roll)
+        def route_scroll(widget):
+            for child in widget.winfo_children():
+                child.bind("<MouseWheel>",lambda e:(roll(e),"break")[1])
+                route_scroll(child)
+        def field(name,width=6,parent=sf):
+            f=row(parent,gap=6)
+            label(f,name,width=width)
+            return f
+        def spin(f,var,low=0,high=60,inc=.05):
+            ttk.Spinbox(f,textvariable=var,from_=low,to=high,increment=inc,width=5,
+                        format="%.2f" if inc<1 else "%.0f").pack(side="left",fill="x",expand=True)
+        def switch(f,name,var,side="right"):
+            b=button(f,name,lambda:var.set(not var.get()),side=side,padding=(4,4))
+            def paint(*_):
+                b.configure(image=self.icons["on" if var.get() else "off"],compound="right")
+            var.trace_add("write",paint)
+            paint()
+        def swatch(f,hexcolor,cmd):
+            box=tk.Frame(f,bg=P.CARD_HI,highlightthickness=1,highlightbackground="#50515e")
+            box.pack(side="left",padx=4)
+            b=tk.Button(box,bg=hexcolor,width=2,font=(FONT[0],-10),relief="flat",
+                        bd=0,pady=1,padx=1,cursor="hand2",command=cmd)
+            b.pack(side="left",padx=6,pady=4)
+            arrow=tk.Label(box,image=self.icons["down"],bg=P.CARD_HI,cursor="hand2",bd=0)
+            arrow.pack(side="left",padx=(1,4))
+            arrow.bind("<Button-1>",lambda e:cmd())
+            return b
+        library=row(sf,gap=(0,7))
+        self.family_label=label(library,"",font=(FONT[0],-15,"bold"),foreground=P.ACCENT)
+        self.library_btn=button(library,"风格库   Ctrl+G",self.show_gallery,"grid","right")
+        self._pen_cards(sf)
+        self.compat=ttk.Frame(sf)
+        label(self.compat,"旧工程  ",style="Hint.TLabel")
+        label(self.compat,"",textvariable=self.style_label)
+        self.legacy_color=swatch(self.compat,"#c8102e",self.pick_color)
+        switch(self.compat,"线  ",self.rule)
+        anchor=library
+        def legacy(*_):
+            code=self.style.get()
+            title="手写" if code=="D" else self.collection.get() or "自定义"
+            self.family_label.configure(text=title if code in ("D","M") else "兼容模式")
+            if code=="D":
+                self.pen_panel.pack(fill="x",after=library,pady=(0,5))
+            else:
+                self.pen_panel.pack_forget()
+            if code in ("D","M"):
+                self.compat.pack_forget()
+            else:
+                self.compat.pack(fill="x",before=anchor,pady=5)
+        self.style.trace_add("write",legacy)
+        self.collection.trace_add("write",legacy)
+        legacy()
+        self.font_combo=cb=ttk.Combobox(field("字体"),values=[s for s,fn in self.api.FONT_CHOICES],
+                        textvariable=self.font_label,width=9,state="readonly")
+        cb.pack(fill="x",expand=True)
+        for event in ("<Button-1>","<Down>","<space>","<Alt-Down>"):
+            cb.bind(event,self.font_popup)
+        cb.bind("<<ComboboxSelected>>",lambda e:self.refresh_preview())
+        f=field("字号")
+        spin(f,self.size,8,400,1)
+        label(f,"  px     颜色 ")
+        self.ink_btn=swatch(f,"#ffffff",self.pick_ink)
+        self.weights=Segments(field("粗细"),self.thickness,self.api.THICKNESS)
+        divider(sf,10)
+        self.layout_choice=tk.StringVar(value="横排")
+        self.layout_picker=Segments(field("排版"),self.layout_choice,style_bank.LAYOUTS)
+        self.layout_choice.trace_add("write",lambda *_:self.change_layout() if not self.sync_layout else None)
+        self.sync_layout=False
+        def sync(*_):
+            self.sync_layout=True
+            try:
+                self.layout_choice.set("竖排" if self.vertical.get() else self.arrangement.get())
+            finally:
+                self.sync_layout=False
+        self.vertical.trace_add("write",sync)
+        self.arrangement.trace_add("write",sync)
+        tilted=ttk.Frame(sf)
+        label(tilted,"角度 °",width=7)
+        spin(tilted,self.angle,-45,45,1)
+        motion_row=field("入场")
+        self.motion_combo=ttk.Combobox(motion_row,values=style_bank.MOTIONS,textvariable=self.motion,
+                                      state="readonly",width=5)
+        self.motion_combo.pack(side="left",expand=True,fill="x")
+        self.motion_combo.bind("<<ComboboxSelected>>",lambda e:self.write_on.set(True))
+        label(motion_row,"    退场  ")
+        self.exit_combo=ttk.Combobox(motion_row,values=style_bank.EXITS,textvariable=self.out_motion,
+                                    state="readonly",width=5)
+        self.exit_combo.pack(side="left",expand=True,fill="x")
+        hand=self.hand_controls=ttk.Frame(sf)
+        self.hands=Segments(field("手写幅度",9,hand),self.hand_style,self.api.HAND_STYLES)
+        self.join_row=row(hand,gap=1)
+        switch(self.join_row,"跨字连笔   ",self.cross_join)
+        progressive=ttk.Frame(self.join_row)
+        switch(progressive,"逐笔   ",self.write_on,"left")
+        rhythm=ttk.Frame(sf)
+        label(rhythm,"自然运笔")
+        switch(rhythm,"",self.natural)
+        surface=field("质感")
+        Segments(surface,self.texture,style_bank.TEXTURES)
+        f=field("边缘")
+        self.color_btn=swatch(f,self.shade.get(),self.pick_shade)
+        self.shade.trace_add("write",lambda *_:self.color_btn.configure(bg=self.shade.get()))
+        Segments(f,self.edge,("无","柔影","描边"))
+        f=field("入场 秒",7)
+        spin(f,self.enter_dur)
+        self.enter_input=f.winfo_children()[-1]
+        label(f,"    退场   ")
+        spin(f,self.exit_dur)
+        self.exit_input=f.winfo_children()[-1]
+        def adapt(*_):
+            is_hand=self.style.get()=="D"
+            is_new=self.style.get() in ("D","M")
+            writing=self.motion.get()=="书写"
+            if self.arrangement.get()=="斜排" and not self.vertical.get():
+                tilted.pack(fill="x",before=motion_row,pady=4)
+            else:
+                tilted.pack_forget()
+            if is_hand:
+                hand.pack(fill="x",before=surface)
+            else:
+                hand.pack_forget()
+            if is_hand and writing:
+                progressive.pack(side="left")
+            else:
+                progressive.pack_forget()
+            enabled=not is_hand or self.write_on.get()
+            if is_new and writing and enabled:
+                rhythm.pack(fill="x",before=surface,pady=3)
+            else:
+                rhythm.pack_forget()
+            self.enter_input.configure(state="disabled" if not is_new or self.motion.get()=="静态"
+                                      or (writing and not enabled) else "normal")
+            self.exit_input.configure(state="disabled" if is_new and self.out_motion.get()=="切出" else "normal")
+            for combo in (self.motion_combo,self.exit_combo):
+                combo.configure(state="readonly" if is_new else "disabled")
+        for var in (self.arrangement,self.vertical,self.style,self.write_on,self.motion,self.out_motion):
+            var.trace_add("write",adapt)
+        adapt()
+        f=field("强调词",7)
+        self.keyword_entry=ttk.Entry(f,textvariable=self.keyword,width=6)
+        self.keyword_entry.pack(side="left",fill="x",expand=True)
+        self.accent_btn=swatch(f,"#c8102e",self.pick_color)
+        divider(sf,10)
+        details=self.position_frame=ttk.Frame(sf)
+        def fold():
+            if details.winfo_manager():
+                details.pack_forget()
+                reveal.configure(image=self.icons["right"])
+            else:
+                details.pack(fill="x",after=heading)
+                reveal.configure(image=self.icons["down"])
+        self.fold_position=fold
+        heading=row(sf)
+        reveal=button(heading,"位置与排版",fold,"down")
+        details.pack(fill="x")
+        f=field("纵向",parent=details)
+        self.y_scale=ttk.Scale(f,from_=0.,to=1.,orient="horizontal",length=60,value=.83,command=self._y_slide)
+        self.y_scale.pack(side="left",expand=True,fill="x")
+        entry=ttk.Entry(f,textvariable=self.pos_y,width=6)
+        entry.pack(side="right",padx=(8,0))
+        for event in ("<Return>","<FocusOut>"):
+            entry.bind(event,lambda e:self._y_typed())
+        f=field("横向",parent=details)
+        spin(f,self.pos_x,0,1,.01)
+        label(f,"   行距 %  ")
+        spin(f,self.leading,100,220,1)
+        f=field("字距 %",7,details)
+        spin(f,self.spacing,0,35,.5)
+        label(f,"   倾斜 %  ")
+        spin(f,self.slant,-30,30,1)
+        f=field("不透明度 %",12,details)
+        spin(f,self.opacity,0,100,1)
+        switch(field("日文缺字转假名",15,details),"",self.kana)
+        f=field("重叠 (秒)",8,details)
+        spin(f,self.overlap)
+        label(f,"    每字   ")
+        spin(f,self.write_dur,.05)
+        ttk.Label(details,text="书写入场设为 0 时按每字秒数计时。",style="Hint.TLabel",
+                  wraplength=248).pack(anchor="w")
+        divider(sf,10)
+        f=field("预设")
+        self.preset_combo=ttk.Combobox(f,textvariable=self.preset_name,width=6)
+        self.preset_combo.pack(side="left",expand=True,fill="x")
+        self.preset_combo.bind("<<ComboboxSelected>>",lambda e:self.apply_preset())
+        button(f,"存为预设",self.save_preset)
+        route_scroll(c)
+
+    def reset_line(self):
+        for v in self.line_fields.values():
+            v.set("")
+        self.apply_line()
+
+    def _toggle_log(self):
+        if self.log_visible:
+            self.logframe.pack_forget()
+        else:
+            self.logframe.pack(side="bottom",fill="x",before=self.inside)
+        self.log_visible=not self.log_visible
+
+    def _export_dialog(self):
+        win=self.export_win=tk.Toplevel(self)
+        win.withdraw()
+        win.title("导出字幕")
+        win.configure(bg=P.BG)
+        win.protocol("WM_DELETE_WINDOW",win.withdraw)
+        win.bind("<Escape>",lambda e:win.withdraw())
+        win.transient(self)
+        win.resizable(False,False)
+        f=ttk.Frame(win,padding=24)
+        f.pack(expand=True,fill="both")
+        label(row(f),"导出字幕",style="Brand.TLabel")
+        for name,var in (("输出目录",self.out_dir),("文件名",self.name)):
+            r=row(f,gap=9)
+            label(r,name,width=9)
+            ttk.Entry(r,textvariable=var,width=36).pack(side="left",expand=True,fill="x")
+            if var is self.out_dir:
+                button(r,"浏览",self.pick_out)
+        for title,options in [
+            ("透明图层",[("ProRes 4444",self.fmt_prores),("VP9 WebM",self.fmt_webm),("PNG 序列",self.fmt_png)]),
+            ("烧录成片",[("H.264 MP4",self.fmt_preview),("ProRes 422",self.fmt_burned)])]:
+            r=row(f,gap=7)
+            label(r,title,width=9)
+            for name,v in options:
+                ttk.Checkbutton(r,text=" "+name,variable=v,style="Custom.TCheckbutton").pack(side="left",padx=5)
+        ttk.Label(f,text="部分播放器会忽略透明度，导致文字看起来过粗。\n请在剪辑软件中叠加透明层检查，或另选 H.264 成片预览。",
+                  style="Hint.TLabel").pack(anchor="w",pady=12)
+        self.pbar=ttk.Progressbar(f,mode="determinate",maximum=100)
+        self.pbar.pack(fill="x",pady=6)
+        self.pbar_txt=ttk.Label(f,text="",style="Mono.TLabel")
+        self.pbar_txt.pack(anchor="w")
+        r=row(f,gap=6)
+        button(r,"校验歌词",self.validate_only)
+        button(r,"打开输出目录",self.open_out)
+        self.btn_go=button(r,"开始导出",self.start,side="right",primary=True)
+        self.btn_stop=button(r,"取消",self.stop,side="right",state="disabled")
+
+    def show_export(self):
+        win=self.export_win
+        win.update_idletasks()
+        x=self.winfo_rootx()+(self.winfo_width()-win.winfo_reqwidth())//2
+        y=self.winfo_rooty()+(self.winfo_height()-win.winfo_reqheight())//2
+        win.geometry(f"+{x}+{y}")
+        win.deiconify()
+        win.lift()

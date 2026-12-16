@@ -1,0 +1,2201 @@
+# -*- coding: utf-8 -*-
+"""
+字幕工具 · video-subtitle-fx 的图形前端
+
+双击「字幕工具.bat」运行。流程：选视频 → 写带时间的歌词 → 选风格 → 出片。
+
+输出（落在你选的输出目录）：
+  <名字>_preview.mp4      叠好字幕的预览，验收用
+  <名字>_layer_4444.mov   ProRes 4444 真 alpha，放进剪辑工程叠在成片上
+
+依赖：Python + Pillow + numpy + numpy 背后那套都不用管，脚本自己找 ffmpeg。
+"""
+import os
+import bisect
+import re
+import math
+from functools import lru_cache
+import sys
+import json
+import shutil
+import tempfile
+import subprocess
+import threading
+import time
+import queue
+import traceback
+from collections import OrderedDict
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, colorchooser
+
+import numpy as np
+from PIL import Image, ImageTk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# 允许本文件放在技能根目录或 scripts/ 下
+SKILL = HERE if os.path.isdir(os.path.join(HERE, "assets")) else os.path.dirname(HERE)
+SCRIPTS = os.path.join(SKILL, "scripts")
+sys.path.insert(0, SCRIPTS)
+# 项目自带的是 embeddable Python，它的 ._pth 把 sys.path[0] 固定成 python311.zip，
+# 脚本所在目录**不会**自动进搜索路径。所以同级模块（theme.py）必须手动加，
+# 否则 import 静默失败 → 主题降级成白色界面，而且没有任何报错。
+sys.path.insert(0, SKILL)
+import render as R  # noqa: E402  Ctx / STYLES / resolve_font
+from editor import EditorMixin, STYLE_KEYS
+import style_bank
+from studio import StudioMixin
+
+FONT_DIR = os.path.join(SKILL, "assets", "fonts")
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+FFPROBE_CANDIDATES = [
+    os.path.join(SKILL, "ffprobe.exe"),
+    r"E:\voice\RVC0813Nvidia\ffprobe.exe",
+    r"C:\ffmpeg\bin\ffprobe.exe",
+    r"F:\UVR5\Ultimate Vocal Remover\ffprobe.exe",
+]
+
+
+# --------------------------------------------------------------- 工具探测
+def find_tool(name):
+    if name == "ffmpeg":
+        exe = os.path.join(SKILL, "ffmpeg.exe")
+        return exe if os.path.isfile(exe) else None
+    p = os.environ.get(name.upper())
+    if p and os.path.exists(p):
+        return p
+    # 先看自己目录（便携版），再查 PATH，最后试已知安装位置
+    cands = FFPROBE_CANDIDATES
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    w = shutil.which(name)
+    if w:
+        return w
+    return None
+
+
+PROBE_DUR = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+PROBE_VID = re.compile(r"Video:.*?[,\s](\d{2,5})x(\d{2,5})")
+PROBE_FPS = re.compile(r"([\d.]+)\s*(?:fps|tbr)")
+
+
+def pick_h264(ffmpeg):
+    """挑一个能用的 H.264 编码器。
+
+    优先试 NVENC（GPU 编码），但必须**实际跑一帧**确认能用 —— 光看
+    `-encoders` 列表里有 h264_nvenc 不算数：这台机器上的 2020 版 ffmpeg
+    和新版 NVIDIA 驱动接口对不上，列出来但一编码就报
+    "Cannot get the preset configuration"。所以这里宁可多花 100ms 试一次。
+    """
+    try:
+        out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
+                             capture_output=True, text=True, errors="replace",
+                             creationflags=CREATE_NO_WINDOW).stdout
+    except Exception:
+        return "mpeg4"
+
+    if "h264_nvenc" in out:
+        try:
+            t = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=c=gray:s=320x240:d=0.1",
+                 "-c:v", "h264_nvenc", "-f", "null", "-"],
+                capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=20)
+            if t.returncode == 0:
+                return "h264_nvenc"
+        except Exception:
+            pass
+    for enc in ("libx264", "h264_mf", "h264_qsv", "mpeg4"):
+        if re.search(rf"\b{enc}\b", out):
+            return enc
+    return "mpeg4"
+
+
+def probe_video(path):
+    """拿 宽/高/帧率/时长。优先 ffprobe，没有就用 ffmpeg -i 解析。"""
+    ffmpeg = find_tool("ffmpeg")
+    ffprobe = find_tool("ffprobe")
+    info = {"w": 1920, "h": 1080, "fps": 25.0, "dur": 0.0}
+
+    if ffprobe:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height,r_frame_rate",
+             "-show_entries", "format=duration", "-of", "json", path],
+            capture_output=True, text=True, errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        ).stdout
+        try:
+            j = json.loads(out)
+            st = j["streams"][0]
+            info["w"] = int(st["width"])
+            info["h"] = int(st["height"])
+            num, den = st.get("r_frame_rate", "25/1").split("/")
+            if float(den) > 0 and float(num) > 0:
+                info["fps"] = float(num) / float(den)
+            info["dur"] = float(j.get("format", {}).get("duration", 0) or 0)
+            if info["dur"] > 0:
+                return info
+        except Exception:
+            pass
+
+    if not ffmpeg:
+        return info
+    r = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
+                       capture_output=True, text=True, errors="replace",
+                       creationflags=CREATE_NO_WINDOW)
+    txt = r.stderr
+    m = PROBE_DUR.search(txt)
+    if m:
+        info["dur"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    for line in txt.splitlines():
+        if "Video:" not in line:
+            continue
+        m = PROBE_VID.search(line)
+        if m:
+            info["w"], info["h"] = int(m.group(1)), int(m.group(2))
+        m = PROBE_FPS.search(line)
+        if m:
+            try:
+                v = float(m.group(1))
+                if 1 <= v <= 240:
+                    info["fps"] = v
+            except ValueError:
+                pass
+        break
+    return info
+
+
+def grab_frame(video, t, out_png):
+    """抽一帧做预览底图（快 seek）。"""
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        return False
+    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{max(0.0, t):.3f}", "-i", video, "-frames:v", "1",
+                    "-vf", "scale=1280:-2", out_png],
+                   capture_output=True, creationflags=CREATE_NO_WINDOW)
+    return os.path.exists(out_png)
+
+
+# --------------------------------------------------------------- 歌词解析
+RE_MMSS = re.compile(r"^\s*\[?\s*(\d{1,3})\s*:\s*(\d{1,2}(?:\.\d+)?)\s*\]?\s*(.*)$")
+RE_SEC_BR = re.compile(r"^\s*\[\s*(\d{1,4}(?:\.\d+)?)\s*\]\s*(.+)$")
+RE_SEC_PL = re.compile(r"^\s*(\d{1,4}(?:\.\d+)?)\s+(.+)$")
+RE_SUFFIX = re.compile(r"\s*@(?:([ABCD])|(x|y|size)=([^\s@]*))\s*$")
+
+
+def split_suffix(line):
+    """从右往左读，重复设置以最右侧为准。保留原始后缀供点拍回写。"""
+    body = line
+    params, errors, style = {}, [], None
+    while (m := RE_SUFFIX.search(body)):
+        body = body[:m.start()]
+        code, key, raw = m.groups()
+        if code:
+            style = style or code
+            continue
+        try:
+            value = int(raw) if key == "size" else float(raw)
+            lo, hi = (8,400) if key == "size" else (0,1)
+            if not lo <= value <= hi:
+                raise ValueError
+            params.setdefault(key, value)
+        except (ValueError, OverflowError):
+            errors.append(f"@{key}={raw} 无效（字号 8~400，位置 0~1）")
+    return body.strip(), line[len(body):], style, params, errors
+
+
+def fmt_mmss(t):
+    t = max(0.0, float(t))
+    m,cs=divmod(round(t*100),6000)
+    return f"{m:02d}:{cs/100:05.2f}"
+
+
+def match_time(line):
+    """从一行里抿出 (秒, 正文)。认不得返回 (None, 原文)。"""
+    m = RE_MMSS.match(line)
+    if m:
+        return int(m.group(1)) * 60 + float(m.group(2)), m.group(3).strip()
+    m = RE_SEC_BR.match(line)
+    if m:
+        return float(m.group(1)), m.group(2).strip()
+    m = RE_SEC_PL.match(line)
+    if m:
+        return float(m.group(1)), m.group(2).strip()
+    return None, line.strip()
+
+
+def scan_lyric_lines(text):
+    """扫出所有歌词行（包括还没写时间的），带着行号和行尾风格后缀。"""
+    rows = []
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = raw.replace("\ufeff", "").strip()
+        if not line or line.startswith("#"):
+            continue
+        t0, body = match_time(line)
+        body, suffix, style, params, errors = split_suffix(body)
+        if body:
+            rows.append(dict(line=no, t0=t0, text=body, suffix=suffix, style=style,
+                             params=params, errors=errors))
+    return rows
+
+
+def parse_lyrics(text, overlap=0.12, default_dur=2.8,
+                 min_dur=0.4, max_dur=14.0, offset=0.):
+    """一行一句。认得  [00:12.40] 词 / 00:12.40 词 / 12.4 词，行尾可加 @A~@D。
+
+    没写时间的行会在 errors 里点名，可以用界面里的点拍器补。
+    返回 (segments, errors)。segments 里每项 {t0, dur, text, style}。
+    """
+    rows, errors = [], []
+    for r in scan_lyric_lines(text):
+        if r["t0"] is None:
+            errors.append(f"第 {r['line']} 行没时间：{r['text'][:28]}")
+            continue
+        errors.extend(f"第 {r['line']} 行 {msg}" for msg in r["errors"])
+        rows.append([r["t0"], r["text"], r["style"], r["line"], r["params"]])
+
+    rows.sort(key=lambda r: r[0])
+    segs = []
+    for i, (t0, body, style, no, params) in enumerate(rows):
+        if i + 1 < len(rows):
+            dur = rows[i + 1][0] - t0 + overlap
+        else:
+            dur = default_dur
+        dur = max(min_dur, min(dur, max_dur))
+        body = body.replace("\\n", "\n")
+        segs.append({"t0": round(t0 + offset, 3), "dur": round(dur, 3), "params":params,
+                     "text": body, "style": style, "_line": no})
+    return segs, errors
+
+
+def check_overrun(segs, vdur):
+    """找出时间轴超出视频的句子。返回 (开始时间就在片外的, 会被结尾截断的)。"""
+    if not vdur or vdur <= 0:
+        return [], []
+    over = [s for s in segs if s["t0"] >= vdur - 0.01]
+    cut = [s for s in segs if s["t0"] < vdur - 0.01 < s["t0"] + s["dur"]]
+    return over, cut
+
+
+# --------------------------------------------------------------- 音频（点拍用）
+ALIAS = "subbeats"
+try:
+    import ctypes
+    from ctypes import wintypes
+    _winmm = ctypes.WinDLL("winmm")
+    _winmm.mciSendStringW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR,
+                                      wintypes.UINT, wintypes.HANDLE]
+    _winmm.mciSendStringW.restype = wintypes.UINT
+except Exception:
+    _winmm = None
+
+
+def mci(cmd):
+    """发一条 mci 命令，返回错误码（0 是成功）。"""
+    if _winmm is None:
+        return -1
+    try:
+        return _winmm.mciSendStringW(cmd, None, 0, None)
+    except Exception:
+        return -1
+
+
+def mci_query(cmd):
+    """带返回值的 mci 命令。"""
+    if _winmm is None:
+        return None
+    buf = ctypes.create_unicode_buffer(256)
+    try:
+        err = _winmm.mciSendStringW(cmd, buf, 256, None)
+    except Exception:
+        return None
+    return buf.value if err == 0 else None
+
+
+# --------------------------------------------------------------- 出片
+@lru_cache(maxsize=512)
+def _font_text(text, path, kana):
+    """一次分词同时服务于预览、出片检查和导出，工程始终保存原文。"""
+    import kana_fallback
+    value, report = kana_fallback.convert(text,path) if kana else (text, [])
+    changed = tuple(f"{r['orig']}→{r['kana']}" for r in report if r["kana"])
+    missing = "".join(kana_fallback.coverage(path,value)[1])
+    return value, changed, missing
+
+
+def prepare_segment(seg, style, params, scale=1., kana=False, source=None):
+    """静帧、播放、导出共用同一条参数路径，先覆盖单句，再按预览缩放。"""
+    p = {**params, **seg.get("params", {})}
+    resolved_style = seg.get("style") or style
+    if resolved_style in ("A","B","C"):
+        p.pop("angle",None)
+    if resolved_style=="D" and style=="M":
+        p.pop("motion",None)
+    if "size" in p and scale != 1:
+        if source and (p.get("vertical") or resolved_style in ("D","M")):
+            p["_source_geometry"] = (*source,p["size"])
+        p["size"] = max(1, round(p["size"] * scale))
+    result = dict(seg, style=resolved_style, params=p)
+    if resolved_style in ("D","M") and p.get("font"):
+        value, changed, missing = _font_text(seg["text"],p["font"],kana)
+        result.update(text=value, readings=changed, missing=missing)
+    return result
+
+
+def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
+    """渲染 + 编码，全程走管道，不落中间 PNG（除非你要求 PNG 序列）。
+
+    opts 键：video, segs, w, h, fps, start, end, style, params,
+             out_dir, name, font, kana, crf, formats
+    formats 取值：prores / webm / png / preview，默认 ["prores"]
+    返回 {格式: 路径}，取消返回 None。
+    """
+    log = on_log or (lambda s: None)
+    prog = on_progress or (lambda done, total: None)
+    cancelled = lambda: bool(should_cancel and should_cancel())
+
+    ffmpeg = find_tool("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("请检查工具目录里的 ffmpeg.exe")
+
+    video = opts["video"]
+    w, h, fps = int(opts["w"]), int(opts["h"]), float(opts["fps"])
+    start, end = float(opts["start"]), float(opts["end"])
+    out_dir = opts["out_dir"]
+    name = opts["name"]
+    os.makedirs(out_dir, exist_ok=True)
+
+    fmts = list(opts.get("formats") or ["prores"])
+    if not fmts:
+        fmts = ["prores"]
+
+    params = dict(opts["params"])
+    if opts.get("font"):
+        params.setdefault("font",opts["font"])
+    segs = []
+    for num,s in enumerate(opts["segs"],1):
+        line = prepare_segment(s,opts["style"],params,kana=opts.get("kana",False))
+        segs.append(line)
+        if line.get("readings"):
+            log(f"第 {num} 句 · " + "、".join(line["readings"]))
+        if line.get("missing"):
+            log(f"[缺字] 第 {num} 句 · {line['missing']}")
+
+    total = max(1, int(round((end - start) * fps)))
+    ctx = R.Ctx(w, h, fps, R.resolve_font(opts.get("font")))
+    rand_seed = 7
+
+    enc = pick_h264(ffmpeg)
+    crf = str(opts.get("crf", 18))
+    if enc == "libx264":
+        vargs = ["libx264", "-crf", crf]
+    elif enc == "h264_nvenc":
+        # 2020 版的 nvenc 不吃 -preset p1..p7，只给码率控制
+        vargs = ["h264_nvenc", "-rc", "vbr", "-cq", crf, "-b:v", "0"]
+    elif enc in ("h264_mf", "h264_qsv"):
+        vargs = [enc, "-b:v", "10M"]
+    else:
+        vargs = ["mpeg4", "-q:v", "3"]
+    if enc not in ("libx264", "h264_nvenc") and "preview" in fmts:
+        log(f"[注意] 这个 ffmpeg 没有 libx264，预览改用 {enc}（交付层不受影响）")
+    elif enc == "h264_nvenc" and "preview" in fmts:
+        log("[提示] 预览编码走 GPU（NVENC）")
+
+    outs = {}
+    procs = []          # (key, Popen, errfile, path)
+    png_dir = None
+
+    raw_in = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
+              "-r", f"{fps:g}", "-i", "-"]
+
+    def spawn(key, tail, path):
+        errf = tempfile.TemporaryFile()
+        try:
+            p = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                                  *raw_in, *tail],
+                                 stdin=subprocess.PIPE, stderr=errf,
+                                 creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            # 起来失败就把之前已经启动的那几个收掉，否则它们会一直挂着
+            errf.close()
+            for _k, pp, ee, _pa in procs:
+                try:
+                    pp.kill()
+                except Exception:
+                    pass
+                try:
+                    ee.close()
+                except Exception:
+                    pass
+            raise
+        procs.append((key, p, errf, path))
+        outs[key] = path
+
+    if "prores" in fmts:
+        layer = os.path.join(out_dir, f"{name}_layer_4444.mov")
+        spawn("prores", ["-c:v", "prores_ks", "-profile:v", "4444",
+                         "-pix_fmt", "yuva444p10le", "-vendor", "apl0", layer], layer)
+
+    if "webm" in fmts:
+        webm = os.path.join(out_dir, f"{name}_layer_vp9.webm")
+        spawn("webm", ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                       "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30",
+                       "-row-mt", "1", webm], webm)
+
+    # 烧好字幕的成片：mp4(H.264) 日常看，mov(ProRes 422) 交给剪辑软件
+    overlays = []
+    if "preview" in fmts:
+        overlays.append(("preview", os.path.join(out_dir, f"{name}_preview.mp4"),
+                         ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "copy"]))
+    if "burned_mov" in fmts:
+        overlays.append(("burned", os.path.join(out_dir, f"{name}_burned.mov"),
+                         ["-c:v", "prores_ks", "-profile:v", "2",
+                          "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-ar", "48000"]))
+    if overlays:
+        fc = (f"[0:v]fps={fps:g},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[bg];"
+              f"[bg][1:v]overlay=0:0:format=auto[out]")
+        # 背景从 start 秒开始取（输入 seek 会把时间戳归零，正好和字幕层对齐），
+        # 输出用 -t 硬卡时长——否则 overlay 会一直透传背景，直到整条影片放完。
+        prev_in = ["-ss", f"{start:g}"] if start > 0 else []
+        dur = max(0.04, end - start)
+        for key, path, tail in overlays:
+            errf = tempfile.TemporaryFile()
+            p = subprocess.Popen(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                 *prev_in, "-i", video,
+                 *raw_in,
+                 "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
+                 "-t", f"{dur:.4f}",
+                 *tail, path],
+                stdin=subprocess.PIPE, stderr=errf, creationflags=CREATE_NO_WINDOW)
+            procs.append((key, p, errf, path))
+            outs[key] = path
+
+    if "png" in fmts:
+        png_dir = os.path.join(out_dir, f"{name}_png")
+        os.makedirs(png_dir, exist_ok=True)
+        outs["png"] = png_dir
+
+    if not procs and png_dir is None:
+        raise RuntimeError("一个输出格式都没选")
+
+    import random as _random
+    _random.seed(rand_seed)
+
+    # 复用同一张画布，每帧清空后重画。
+    # 注意不能用 Image.frombuffer 共享 numpy 内存：Pillow 12 那里返回的是拷贝，
+    # 画上去的东西不会出现在原缓冲里，成片会变成全透明（踩过，成片没字幕）。
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    data = bytes(w * h * 4)
+    is_blank = True
+    done = 0
+    # 按起始时间排序后用一个滑动指针扫描，避免每帧都遍历全部句子
+    slots = sorted(segs, key=lambda s: s["t0"])
+    ptr = 0
+    try:
+        for i in range(total):
+            if cancelled():
+                raise _Cancelled()
+            t = start + i / fps
+            while ptr < len(slots) and slots[ptr]["t0"] + slots[ptr]["dur"] <= t:
+                ptr += 1
+            active = []
+            j = ptr
+            while j < len(slots) and slots[j]["t0"] <= t:
+                if t < slots[j]["t0"] + slots[j]["dur"]:
+                    active.append(slots[j])
+                j += 1
+
+            if active or not is_blank:
+                canvas.paste((0, 0, 0, 0), (0, 0, w, h))     # 清空只要 0.2ms
+                for s in active:
+                    R.draw_segment(canvas, t, s, ctx)
+                if procs:
+                    data = canvas.tobytes()
+                is_blank = not active
+
+            # 时间偏移、间奏、尾帧也要有对应的透明 PNG，序列不能跳号。
+            if png_dir is not None:
+                canvas.save(os.path.join(png_dir, f"sub_{i + 1:04d}.png"), compress_level=1)
+            for key, p, _f, _path in procs:
+                try:
+                    p.stdin.write(data)
+                except (BrokenPipeError, OSError):
+                    raise RuntimeError(_pipe_failure(procs))
+
+            done = i + 1
+            if done % max(1, total // 200) == 0 or done == total:
+                prog(done, total)
+
+        for _k, p, _f, _path in procs:
+            try:
+                p.stdin.close()
+            except Exception:
+                pass
+        failed = []
+        for key, p, errf, path in procs:
+            try:
+                rc = p.wait(timeout=60)     # 编码器卡死不能无限等，否则界面永远出不来
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
+                failed.append(f"{key} 编码超时（60 秒没动静），已强制中止")
+                continue
+            if rc != 0:
+                try:
+                    errf.seek(0)
+                    txt = errf.read().decode("utf-8", "replace").strip()
+                except Exception:
+                    txt = ""
+                failed.append(f"{key} 编码失败：{txt[-900:] or '无输出'}")
+        for _k, _p, errf, _path in procs:
+            errf.close()
+        if failed:
+            raise RuntimeError("\n".join(failed))
+    except _Cancelled:
+        for _k, p, errf, _path in procs:
+            try:
+                p.kill()
+                p.wait(timeout=3)      # 等它真死，否则文件句柄还占着删不掉
+            except Exception:
+                pass
+            try:
+                errf.close()
+            except Exception:
+                pass
+        for path in outs.values():
+            _rm_output(path)
+        log("已取消")
+        return None
+    except Exception:
+        for _k, p, errf, _path in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            try:
+                errf.close()
+            except Exception:
+                pass
+        # 出错时清掉写了一半的文件，不然下次出片还要跟它较劲
+        for path in outs.values():
+            _rm_output(path)
+        raise
+
+    return outs
+
+
+def _rm_output(path, tries=4):
+    """删掉产物。Windows 上 ffmpeg 刚被 kill 时文件句柄可能还没释放，所以要重试。"""
+    import time as _t
+    for i in range(tries):
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=(i == tries - 1))
+                if not os.path.exists(path):
+                    return True
+            else:
+                os.remove(path)
+                return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        _t.sleep(0.2)
+    return not os.path.exists(path)
+
+
+def _pipe_failure(procs):
+    """ffmpeg 提前退出时，把真正的报错捧出来，而不是只说 broken pipe。"""
+    msgs = []
+    for key, p, f, _path in procs:
+        if p.poll() not in (None, 0):
+            try:
+                f.seek(0)
+                txt = f.read().decode("utf-8", "replace").strip()
+            except Exception:
+                txt = ""
+            msgs.append(f"{key} 进程退了（码 {p.poll()}）：{txt[-800:] or '无输出'}")
+    return "\n".join(msgs) or "ffmpeg 异常退出，但没抓到错误信息"
+
+
+class _Cancelled(Exception):
+    pass
+
+
+
+
+# --------------------------------------------------------------- 界面
+class DarkText(ttk.Frame):
+    """tk.Text + ttk.Scrollbar 的组合。
+
+    tkinter 自带的 ScrolledText 用的是原生 tk.Scrollbar，在 Windows 上不吃
+    background/troughColor 这些选项，深色主题里会露出一条白边，很扎眼。
+    这里自己拼一个，滚动条走 ttk，能跟主题一起变深。
+    """
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent)
+        self.text = tk.Text(self, **kw)
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self._sb = sb
+
+    def configure(self, **kw):
+        """配置一律转给内部 Text。
+
+        这里必须显式覆盖：ttk.Frame 本身有 configure 方法，__getattr__ 根本不会
+        被触发，于是 logbox.configure(state="disabled") 会调到 Frame 上，
+        报 `unknown option "-state"`。
+        """
+        return self.text.configure(**kw)
+
+    config = configure
+
+    def cget(self, key):
+        """读属性也转给内部 Text（Frame 同样自带 cget，不覆盖会报 unknown option）。"""
+        return self.text.cget(key)
+
+    def __getattr__(self, name):
+        # insert / delete / get / see 这些 Frame 上没有的，转给内部 Text
+        return getattr(self.text, name)
+
+
+# 手写风格的"野性"档位：控制每字大小差和倾斜幅度
+HAND_STYLES = {
+    "含蓄": {"scale_range": (0.94, 1.06), "rot_range": (-3.0, 3.0)},
+    "自然": {"scale_range": (0.88, 1.12), "rot_range": (-6.5, 6.5)},
+    "张扬": {"scale_range": (0.80, 1.20), "rot_range": (-9.0, 9.0)},
+}
+
+# A/B/C 使用可变字重，D 按相同五档插值笔压半径，兼容旧 bold。
+THICKNESS = {
+    "很细": {"weight": 250, "bold": 0},
+    "细":   {"weight": 420, "bold": 0},
+    "正常": {"weight": 600, "bold": 0},
+    "粗":   {"weight": 800, "bold": 1},
+    "很粗": {"weight": 900, "bold": 2},
+}
+
+# 样式下拉用的显示名 → 内部代号
+STYLE_LABELS = [("A", "A 横排淡入"), ("B", "B 斜排滑入"),
+                ("C", "C 粒子聚字"), ("D", "D 手写体"), ("M","组合排版")]
+
+FONT_NICK = {
+    "NotoSansSC-VF.ttf": "Noto Sans SC · 黑体",
+    "LXGWWenKai-Regular.ttf": "霞鹜文楷",
+    "WDXLLubrifontSC-Regular.ttf": "WDXL Lubrifont SC",
+    "ShokakiSarari.ttf": "しょかきさらり行体 ★首选",
+    "Yosugara.ttf": "夜すがら",
+    "ShokakiPen_GyoB.ttf": "しょかきペン行B",
+    "ShokakiPen_KaiA.ttf": "しょかきペン楷A",
+    "ShokakiPen_SouC.ttf": "しょかきペン草C",
+    "Kouzan_Gyousho.ttf": "衡山毛筆行書",
+    "Kouzan_Sousho.ttf": "衡山毛筆草書",
+    "Migikataagari.ttf": "右肩上がり",
+    "AoharuMarkerMini.ttf": "青春マーカー",
+    "Yomogi-Regular.ttf": "よもぎ",
+    "ZenKurenaido-Regular.ttf": "ぜんくれないど",
+    "KleeOne-Regular.ttf": "クレーOne",
+    "KaiseiDecol-Regular.ttf": "解星デコール",
+    "YuseiMagic-Regular.ttf": "ゆせいマジック",
+    "HachiMaruPop-Regular.ttf": "はちまるポップ",
+    "SlacksideOne-Regular.ttf": "SlacksideOne",
+    "NotoSerifSC-VF.ttf": "思源宋体",
+}
+
+FONT_ORDER = ["ShokakiSarari.ttf","LXGWWenKai-Regular.ttf",
+              "NotoSansSC-VF.ttf","WDXLLubrifontSC-Regular.ttf", "Yosugara.ttf", "ShokakiPen_GyoB.ttf",
+              "ShokakiPen_KaiA.ttf", "ShokakiPen_SouC.ttf",
+              "Kouzan_Gyousho.ttf", "Kouzan_Sousho.ttf",
+              "Migikataagari.ttf", "AoharuMarkerMini.ttf"]
+
+
+def scan_fonts():
+    """扫 assets/fonts 目录。往里面丢新字体，重启就能在界面里选到。"""
+    items = [("思源宋体（默认）", None)]
+    try:
+        files = [f for f in os.listdir(FONT_DIR)
+                 if f.lower().endswith((".ttf", ".otf", ".ttc"))
+                 and f != "NotoSerifSC-VF.ttf"]
+    except OSError:
+        return items
+    ordered = [f for f in FONT_ORDER if f in files]
+    ordered += sorted(f for f in files if f not in ordered)
+    for fn in ordered:
+        items.append((FONT_NICK.get(fn) or os.path.splitext(fn)[0], fn))
+    return items
+
+
+FONT_CHOICES = scan_fonts()
+HAND_FONT = next((label for label,fn in FONT_CHOICES if fn=="ShokakiSarari.ttf"),FONT_CHOICES[0][0])
+
+# 笔迹预设只改书写特征，保留字号、位置、墨色和时间。
+PENS = {
+    "日记": dict(thickness="细",hand_style="含蓄",texture="清墨",spacing="4",slant="5",cross_join=False),
+    "夏日": dict(thickness="正常",hand_style="自然",texture="清墨",spacing="1.5",slant="12",cross_join=True),
+    "情绪": dict(thickness="粗",hand_style="张扬",texture="干笔",spacing="0",slant="19",cross_join=True),
+}
+
+SAMPLE = """# 一行一句，时间在前。三种写法都认：
+#   [00:12.40] だから僕は音楽を辞めた
+#   00:12.40 だから僕は音楽を辞めた
+#   12.4 だから僕は音楽を辞めた
+# 选中一句后，可以直接在画面里拖动手写字幕，或在「本句」设置位置和字号。
+# 井号开头是注释
+#
+# 不想手写时间：只管把歌词一行行写下来，
+# 然后选视频 → 点左下「点拍」→「开始点拍」→ 边听边敲空格。
+
+[00:00.40] だから僕は音楽を辞めた
+[00:04.00] 夏の風、青い空
+[00:08.20] いつかまた会えるかな
+"""
+
+
+class App(StudioMixin, EditorMixin, tk.Tk):
+    def __init__(self, quiet=False):
+        super().__init__()
+        if quiet:
+            self.withdraw()
+        self.report_callback_exception = self._on_error
+        self.title("字幕工具 · video-subtitle-fx")
+        # 按屏幕比例定窗口，别写死：4K 屏 150% 缩放下 1000 逻辑像素会顶出屏幕
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(2160, int(sw * 0.93))
+        h = min(1320, int(sh * 0.88))
+        self.geometry(f"{w}x{h}")
+        self.minsize(1060, min(700,int(sh*.88)))
+
+        self.video = tk.StringVar()
+        self.out_dir = tk.StringVar()
+        self.last_out = None
+        self.name = tk.StringVar(value="subs")
+        for key,value in style_bank.DEFAULTS.items():
+            factory=tk.BooleanVar if isinstance(value,bool) else tk.StringVar
+            setattr(self,key,factory(value=value))
+        self.collection.set("手写")
+        self.multiline.set(True)
+        self.style = tk.StringVar(value="D")
+        self.style_label = tk.StringVar(value="D 手写体")
+        self.font_label = tk.StringVar(value=HAND_FONT)
+        self.size = tk.StringVar(value="96")
+        self.pos_y = tk.StringVar(value="0.83")
+        self.overlap = tk.StringVar(value="0.12")
+        self.accent = (200, 16, 46)
+        self.ink = (255, 255, 255)
+        self.kana = tk.BooleanVar(value=True)
+        self.rule = tk.BooleanVar(value=True)
+        self.fmt_prores = tk.BooleanVar(value=True)
+        self.fmt_webm = tk.BooleanVar(value=False)
+        self.fmt_png = tk.BooleanVar(value=False)
+        self.fmt_preview = tk.BooleanVar(value=False)
+        self.fmt_burned = tk.BooleanVar(value=False)
+        self.show_beat = tk.BooleanVar(value=False)
+        self.natural = tk.BooleanVar(value=True)
+        self.texture = tk.StringVar(value="清墨")
+        self.edge = tk.StringVar(value="无")
+        self.shade = tk.StringVar(value="#0e121d")
+        self.spacing = tk.StringVar(value="1.5")
+        self.slant = tk.StringVar(value="12")
+        self.opacity = tk.StringVar(value="94")
+        self.loop_line = tk.BooleanVar(value=False)
+        self._loop_range = None
+        self.write_on = tk.BooleanVar(value=True)
+        self.hand_style = tk.StringVar(value="自然")
+        self.thickness = tk.StringVar(value="正常")
+        self.write_dur = tk.StringVar(value="0.38")
+        self.enter_dur = tk.StringVar(value="1.8")
+        self.exit_dur = tk.StringVar(value="0.35")
+
+        self.meta_txt = tk.StringVar(value="未选视频")
+        self.status = tk.StringVar(value="就绪")
+        self.info = {"w": 1920, "h": 1080, "fps": 25.0, "dur": 0.0}
+
+        self.segs = []
+        self.cur_idx = -1
+        self._bg_cache = OrderedDict()
+        self._bg_cache_bytes = 0
+        self._bg_cache_limit = 192 * 1024 * 1024
+        self._photo = None
+        self._prev_job = None
+        self._running = False
+        self._cancel = False
+        self._worker = None
+        self._q = queue.Queue()
+
+        # 点拍器
+        self.audio_path = None
+        self.audio_key = None
+        self.audio_open = False
+        self.audio_len = 0
+        self.playing = False
+        self.beat_mode = False
+        self.beat_rows = []
+        self.beat_ptr = 0
+        self.beat_filled = []
+        self.last_tap = 0.0
+        self.pos_txt = tk.StringVar(value="00:00.00 / 00:00.00")
+        self.beat_txt = tk.StringVar(value="先选视频，再点「开始点拍」")
+
+        # 实时播放预览
+        self.play_txt = tk.StringVar(value="")
+        self._pv_proc = None
+        self._pv_playing = False
+        self._pv_t0 = 0.0
+        self._pv_idx = 0
+        self._pv_size = (960, 540)
+        self._pv_paused_at = None      # 暂停时停在哪一秒，None 表示没有可续播的位置
+        self._pv_logged_err = False    # 预览渲染出错只记一次，别刷屏
+        self._pv_job = None
+        self._pv_q = None              # 后台线程读出来的帧往这塞
+        self._pv_silent = False        # 无音轨时静音播放，用系统时钟代替音频时钟
+        self._pv_wall = 0.0
+        self._pv_ctx = None
+        self._pv_bytes = 0
+        self._pv_segments = []
+        self._pv_starts = []
+        self._pv_ptr = 0
+
+        self.cross_join = tk.BooleanVar(value=True)
+        self.vertical = tk.BooleanVar(value=False)
+        self.pos_x = tk.StringVar(value="0.5")
+        self.offset = tk.StringVar(value="0")
+        self.preset_name = tk.StringVar()
+        self._build_ui()
+        self.lyric.insert("1.0", SAMPLE)
+        self.after(250, self._init_sash)
+        self._bind_events()
+        self.init_editor(SKILL, FONT_CHOICES, STYLE_LABELS, split_suffix)
+        self._reparse()
+        if self.segs:
+            self.lyric.mark_set("insert", f'{self.segs[0]["_line"]}.0')
+            self.read_line()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(80, self._pump)
+        self.after(100, self._beat_tick)
+
+    # ---------------- 布局
+    def _build_ui(self):
+        self.build_studio(sys.modules[__name__])
+
+    def _bind_events(self):
+        self.lyric.text.bind("<KeyRelease>", self._on_caret)
+        self.lyric.text.bind("<ButtonRelease-1>", self._on_caret)
+        self.lyric.text.bind("<space>", self._key_space)
+        self.lyric.text.bind("<BackSpace>", self._key_back)
+        self.bind("<Escape>", lambda e: self.beat_end() if self.beat_mode else self.toggle_focus() if self.focus_view else None)
+        self.preview.bind("<Configure>", self._on_resize)
+        self.timeline.bind("<Configure>", lambda e: self._tl_redraw())
+        self.timeline.bind("<Button-1>", self._tl_press)
+        self.timeline.bind("<B1-Motion>", self._tl_drag)
+        self.timeline.bind("<ButtonRelease-1>", self._tl_release)
+
+    # ---------------- 点拍器
+    def ensure_audio(self):
+        """把视频里的音轨抽成 wav（mci 只吃 wav），换视频才重抽。"""
+        v = self.video.get()
+        if not v or not os.path.exists(v):
+            return None
+        try:
+            key = (v, os.path.getmtime(v))
+        except OSError:
+            key = (v, 0)
+        if self.audio_path and self.audio_key == key and os.path.exists(self.audio_path):
+            return self.audio_path
+        ffmpeg = find_tool("ffmpeg")
+        if not ffmpeg:
+            self.log("找不到 ffmpeg，抽不了音轨")
+            return None
+        out = os.path.join(tempfile.gettempdir(), "subs_beat_audio.wav")
+        self.beat_txt.set("正在从视频里抽音轨，稍等…")
+        self.update_idletasks()
+        r = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+             "-i", v, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", out],
+            capture_output=True, creationflags=CREATE_NO_WINDOW)
+        if r.returncode != 0 or not os.path.exists(out):
+            self.log("抽音轨失败：" + r.stderr.decode("utf-8", "replace")[-400:])
+            return None
+        self.audio_path = out
+        self.audio_key = key
+        return out
+
+    def open_audio(self):
+        p = self.ensure_audio()
+        if not p:
+            return False
+        if self.audio_open:
+            mci(f"close {ALIAS}")
+            self.audio_open = False
+        err = mci(f'open "{p}" type waveaudio alias {ALIAS}')
+        if err != 0:
+            self.log(f"打不开音频（mci 错误码 {err}）")
+            return False
+        self.audio_open = True
+        try:
+            self.audio_len = int(mci_query(f"status {ALIAS} length") or 0)
+        except (TypeError, ValueError):
+            self.audio_len = 0
+        return True
+
+    def audio_pos(self):
+        v = mci_query(f"status {ALIAS} position") if self.audio_open else None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 0
+
+    def audio_toggle(self):
+        if self._pv_playing:
+            self.preview_stop()
+        if not self.audio_open and not self.open_audio():
+            return
+        mode = mci_query(f"status {ALIAS} mode") or "stopped"
+        if mode == "playing":
+            mci(f"pause {ALIAS}")
+            self.playing = False
+            self.btn_play.configure(text="▶ 播放")
+        elif mode == "paused":
+            mci(f"resume {ALIAS}")
+            self.playing = True
+            self.btn_play.configure(text="暂停")
+        else:
+            mci(f"seek {ALIAS} to 0")
+            mci(f"play {ALIAS}")
+            self.playing = True
+            self.btn_play.configure(text="暂停")
+
+    def beat_play_here(self):
+        """从当前待定句前一点开始播。"""
+        if self._pv_playing:
+            self.preview_stop()
+        if not self.audio_open and not self.open_audio():
+            return
+        base = self.last_tap
+        if self.beat_ptr < len(self.beat_rows):
+            r = self.beat_rows[self.beat_ptr]
+            if r["t0"] is not None:
+                base = r["t0"]
+        ms = max(0, int((base - 1.2) * 1000))
+        mci(f"seek {ALIAS} to {ms}")
+        mci(f"play {ALIAS}")
+        self.playing = True
+        self.btn_play.configure(text="暂停")
+
+    def beat_toggle(self):
+        if self.beat_mode:
+            self.beat_end()
+        else:
+            self.beat_start()
+
+    def beat_start(self):
+        if self._pv_playing:
+            self.preview_stop()
+        v = self.video.get()
+        if not v or not os.path.exists(v):
+            messagebox.showwarning("先选视频", "点拍要用音轨，先点右上角「选择视频」视频")
+            return
+        if _winmm is None:
+            messagebox.showerror("用不了", "拿不到 winmm，点拍不可用；手写时间仍可正常出片")
+            return
+        rows = scan_lyric_lines(self.lyric.get("1.0", "end"))
+        if not rows:
+            messagebox.showwarning("没歌词", "文本框里没有可用的歌词行")
+            return
+        todo = [i for i, r in enumerate(rows) if r["t0"] is None]
+        if not todo:
+            if not messagebox.askyesno("都有时间了",
+                                       "每一句都已经有时间了。\n点拍会从头覆盖，确定？"):
+                return
+            first = 0
+        else:
+            first = todo[0]
+        self.commit_edit()
+        self.skip_timed = bool(todo)
+        self.beat_rows = rows
+        self.beat_ptr = first
+        self.beat_filled = []
+        self.last_tap = 0.0
+        self.beat_mode = True
+        # 点拍期间必须锁住歌词框：行号是扫描时记下的，用户中途插一行，
+        # 后面所有行号都会错位，写回去就会覆盖掉别的行内容。
+        try:
+            self.lyric.configure(state="disabled")
+        except Exception:
+            pass
+        self.btn_beat.configure(text="结束点拍")
+        if not self.open_audio():
+            self.beat_mode = False
+            try:
+                self.lyric.configure(state="normal")
+            except Exception:
+                pass
+            self.btn_beat.configure(text="开始点拍")
+            messagebox.showwarning(
+                "这个视频没有声音",
+                "点拍要靠听声音来打时间，视频没有音轨就没法点。\n\n"
+                "两个办法：\n"
+                "  · 在左边歌词里手写时间（戳「格式说明」看写法）\n"
+                "  · 换一个带声音的视频\n\n"
+                "出片和播放预览不受影响，静音也能用。")
+            return
+        self._paint_beat()
+        self._beat_hint()
+        self.pos_txt.set(f"00:00.00 / {fmt_mmss(self.audio_len / 1000)}")
+        self.log(f"点拍就绪：{len(rows)} 句，从第 {first + 1} 句开始，"
+                 f"音频长 {fmt_mmss(self.audio_len / 1000)}")
+        self.lyric.text.focus_set()
+
+    def beat_end(self):
+        was = bool(self.beat_filled)
+        self.beat_mode = False
+        try:
+            self.lyric.configure(state="normal")
+        except Exception:
+            pass
+        self.btn_beat.configure(text="开始点拍")
+        if self.audio_open:
+            mci(f"close {ALIAS}")
+            self.audio_open = False
+        self.playing = False
+        self.btn_play.configure(text="▶ 播放")
+        self.lyric.tag_remove("b_fixed", "1.0", "end")
+        self.lyric.tag_remove("b_cur", "1.0", "end")
+        self.beat_txt.set(f"点拍结束，填了 {len(self.beat_filled)} 句" if was
+                          else "先选视频，再点「开始点拍」")
+        self.commit_edit()
+        self.redraw_editor()
+
+    def beat_tap(self):
+        if not self.beat_mode:
+            return
+        if self.beat_ptr >= len(self.beat_rows):
+            self.beat_txt.set("全部定完了 · 按 Esc 或点「结束点拍」")
+            return
+        try:
+            lead = float(self.lead.get() or 0)
+        except ValueError:
+            lead = 0.15
+        t = max(0.0, self.audio_pos() / 1000.0 - lead)
+        r = self.beat_rows[self.beat_ptr]
+        old = self.lyric.get(f"{r['line']}.0", f"{r['line']}.end")
+        self.beat_filled.append((r["line"], old, r["t0"]))
+        self.set_line_time(r["line"], t, r["text"], r["suffix"])
+        r["t0"] = round(t, 3)
+        self.last_tap = t
+        self.beat_ptr += 1
+        while (getattr(self,"skip_timed",False) and self.beat_ptr < len(self.beat_rows)
+               and self.beat_rows[self.beat_ptr]["t0"] is not None):
+            self.beat_ptr += 1
+        self._paint_beat()
+        self._beat_hint()
+
+    def beat_back(self):
+        if not self.beat_mode or not self.beat_filled:
+            return
+        line_no, old_text, old_t0 = self.beat_filled.pop()
+        self.set_line_time(line_no, None, old_text)
+        for r in self.beat_rows:
+            if r["line"] == line_no:
+                r["t0"] = old_t0
+                break
+        self.beat_ptr = next((i for i, r in enumerate(self.beat_rows)
+                              if r["line"] == line_no), 0)
+        self._paint_beat()
+        self._beat_hint()
+
+    def set_line_time(self, line_no, t, text, suffix=""):
+        new = (f"[{fmt_mmss(t)}] {text}" if t is not None else text) + (suffix or "")
+        # 点拍期间 Text 是 disabled，写之前临时解锁
+        was = str(self.lyric.cget("state"))
+        if was == "disabled":
+            self.lyric.configure(state="normal")
+        self.lyric.delete(f"{line_no}.0", f"{line_no}.end")
+        self.lyric.insert(f"{line_no}.0", new)
+        if was == "disabled":
+            self.lyric.configure(state="disabled")
+
+    def _paint_beat(self):
+        self.lyric.tag_remove("b_fixed", "1.0", "end")
+        self.lyric.tag_remove("b_cur", "1.0", "end")
+        if not self.beat_mode:
+            return
+        self.lyric.tag_configure("b_fixed", background=self._P.CARD_HOV)
+        self.lyric.tag_configure("b_cur", background=self._P.ACCENT_D)
+        for r in self.beat_rows:
+            if r["t0"] is not None:
+                self.lyric.tag_add("b_fixed", f"{r['line']}.0", f"{r['line']}.end")
+        if self.beat_ptr < len(self.beat_rows):
+            ln = self.beat_rows[self.beat_ptr]["line"]
+            self.lyric.tag_add("b_cur", f"{ln}.0", f"{ln}.end")
+            self.lyric.see(f"{ln}.0")
+
+    def _beat_hint(self):
+        if not self.beat_mode:
+            self.beat_txt.set("先选视频，再点「开始点拍」")
+            return
+        if self.beat_ptr >= len(self.beat_rows):
+            self.beat_txt.set("全部定完了 · 按 Esc 或点「结束点拍」")
+            return
+        r = self.beat_rows[self.beat_ptr]
+        self.beat_txt.set(
+            f"第 {self.beat_ptr + 1}/{len(self.beat_rows)} 句  「{r['text'][:26]}」"
+            "    —— 空格定这一句 · Backspace 退一句 · Esc 结束")
+
+    def _beat_tick(self):
+        if self.audio_open:
+            p = self.audio_pos()
+            if self.beat_mode and self.playing:
+                self._tl_update(p / 1000)
+            self.pos_txt.set(f"{fmt_mmss(p / 1000)} / {fmt_mmss(self.audio_len / 1000)}")
+            if self.playing and (mci_query(f"status {ALIAS} mode") or "") == "stopped":
+                self.playing = False
+                self.btn_play.configure(text="▶ 播放")
+        self.after(100, self._beat_tick)
+
+    def _key_space(self, _e=None):
+        if self.beat_mode:
+            self.beat_tap()
+            return "break"
+        return None
+
+    def _key_back(self, _e=None):
+        if self.beat_mode:
+            self.beat_back()
+            return "break"
+        return None
+
+    def on_close(self):
+        if not self.can_leave():
+            return
+        # 播放先停
+        try:
+            self.preview_stop()
+        except Exception:
+            pass
+        # 出片跑到一半就直接关窗口的话，不管它会在后台留下孤儿 ffmpeg 进程
+        # 继续占 CPU 写文件，所以先发取消信号，等它自己收尾
+        if self._running:
+            self._cancel = True
+            w = self._worker
+            if w is not None and w.is_alive():
+                try:
+                    w.join(timeout=3.0)
+                except Exception:
+                    pass
+        try:
+            if self.audio_open:
+                mci(f"close {ALIAS}")
+        except Exception:
+            pass
+        self.destroy()
+
+    # ---------------- 交互
+    def _on_error(self, etype, value, tb):
+        msg = "".join(traceback.format_exception(etype, value, tb))
+        try:
+            self.log(msg)
+        except Exception:
+            pass
+        messagebox.showerror("出错了", msg.strip().splitlines()[-1][:400] +
+                             "\n\n详情见「视图」里的日志")
+
+    def pick_video(self):
+        p = filedialog.askopenfilename(
+            title="选视频",
+            filetypes=[("视频", "*.mp4 *.mov *.mkv *.avi *.webm *.flv"), ("全部", "*.*")])
+        if not p:
+            return
+        self.load_video(p)
+
+    def load_video(self, p):
+        self.preview_stop()
+        if self.audio_open:
+            self.beat_end()
+        self._pv_paused_at = None
+        self._sync_play_btn()
+        self.video.set(p)
+        self.info = probe_video(p)
+        self.load_wave(p)
+        self.start_sec=0.
+        d = self.info["dur"]
+        self.meta_txt.set(f"{self.info['w']}×{self.info['h']}  "
+                          f"{self.info['fps']:g}fps  "
+                          f"{int(d // 60)}:{d % 60:04.1f}")
+        base = os.path.splitext(os.path.basename(p))[0]
+        if self.name.get() in ("subs", ""):
+            self.name.set(re.sub(r'[\\/:*?"<>|]', "_", base)[:40])
+        if not self.out_dir.get():
+            self.out_dir.set(os.path.join(os.path.dirname(p), "subs_out"))
+        self._bg_cache.clear()
+        self._bg_cache_bytes = 0
+        self._tl_redraw()
+        self.status.set("视频已载入")
+        self.refresh_preview()
+
+    def import_txt(self):
+        if self.beat_mode:
+            return
+        p = filedialog.askopenfilename(title="导入歌词", filetypes=[("文本", "*.txt *.lrc"), ("全部", "*.*")])
+        if not p:
+            return
+        for enc in ("utf-8-sig", "utf-8", "cp932", "gbk", "utf-16"):
+            try:
+                with open(p, encoding=enc) as fh:
+                    lyrics = fh.read()
+                    self.preview_stop()
+                    self._pv_paused_at=None
+                    self.filter.set("")
+                    self.commit_edit()
+                    self.lyric.replace("1.0","end-1c",lyrics)
+                    rows=scan_lyric_lines(lyrics)
+                    first=next((r["line"] for r in rows if r["t0"] is not None),1)
+                    self.lyric.mark_set("insert",f"{first}.0")
+                    self.cur_idx = 0
+                    self.commit_edit()
+                    self.redraw_editor()
+                self.status.set(f"已导入 {os.path.basename(p)}（{enc}）")
+                self._reparse()
+                return
+            except UnicodeDecodeError:
+                continue
+            except OSError as e:
+                messagebox.showerror("读不了", str(e))
+                return
+        messagebox.showerror("编码认不出", "这个 txt 的编码试了 utf-8 / cp932 / gbk / utf-16 都不行，另存成 UTF-8 再试")
+
+    def pick_out(self):
+        p = filedialog.askdirectory(title="输出目录")
+        if p:
+            self.out_dir.set(p)
+
+    def pick_shade(self):
+        c=colorchooser.askcolor(color=self.shade.get(),title="柔影和描边颜色")
+        if c and c[1]:
+            self.shade.set(c[1])
+            self.commit_edit()
+            self.refresh_preview()
+
+    def pick_color(self):
+        c = colorchooser.askcolor(color="#%02x%02x%02x" % self.accent, title="强调色")
+        if c and c[0]:
+            self.accent = tuple(int(v) for v in c[0])
+            self.commit_edit()
+            self.legacy_color.configure(bg="#%02x%02x%02x" % self.accent)
+            self.accent_btn.configure(bg="#%02x%02x%02x" % self.accent)
+            self.refresh_preview()
+
+    def pick_ink(self):
+        c = colorchooser.askcolor(color="#%02x%02x%02x" % self.ink, title="字幕文字颜色")
+        if c and c[0]:
+            self.ink = tuple(int(v) for v in c[0])
+            self.commit_edit()
+            self.ink_btn.configure(bg="#%02x%02x%02x" % self.ink)
+            self.refresh_preview()
+
+    def _y_slide(self, v):
+        """拖滑块：写数字框 + 重画。保留三位小数，否则细调看不出变化。"""
+        if getattr(self, "_restoring", False):
+            return
+        self.pos_y.set(f"{float(v):.3f}")
+        self.refresh_preview()
+
+    def _y_typed(self):
+        """手填数字：校验后回写滑块，再重画。超出 0~1 直接夹住。"""
+        try:
+            y = float(self.pos_y.get())
+        except ValueError:
+            # 填了非数字就还原成滑块当前值，别让参数链路拿着脏数据
+            try:
+                y = float(self.y_scale.get())
+            except Exception:
+                y = 0.83
+        y = max(0.0, min(1.0, y))
+        if abs(self.y_scale.get()-y)<1e-7 and self.pos_y.get().strip() in (str(y),f"{y:.3f}"):
+            return
+        self.pos_y.set(f"{y:.3f}")
+        try:
+            self.y_scale.set(y)
+        except Exception:
+            pass
+        self.refresh_preview()
+
+    def step(self, d):
+        if self._pv_playing:
+            self.preview_stop()
+        self._pv_paused_at = None
+        self._sync_play_btn()
+        self._reparse()
+        if not self.segs:
+            return
+        self.cur_idx = max(0, min(len(self.segs) - 1, self.cur_idx + d))
+        self._jump_to(self.segs[self.cur_idx]["_line"])
+        self.refresh_preview()
+
+    def _jump_to(self, line_no):
+        self.lyric.mark_set("insert", f"{line_no}.0")
+        self.read_line()
+        self.lyric.see(f"{line_no}.0")
+        self.lyric.tag_remove("sel", "1.0", "end")
+        if not self.raw:
+            self.lyric.tag_add("sel", f"{line_no}.0", f"{line_no}.end")
+
+    def _on_caret(self, _e=None):
+        if self.beat_mode:
+            return
+        line = int(self.lyric.index("insert").split(".")[0])
+        if line != self._line:
+            self.read_line()
+        for i, s in enumerate(self.segs):
+            if s["_line"] == line:
+                if i != self.cur_idx:
+                    self._pv_paused_at=None
+                    self.cur_idx = i
+                    self.refresh_preview()
+                return
+
+    def _reparse(self):
+        try:
+            ov = float(self.overlap.get() or 0.12)
+        except ValueError:
+            ov = 0.12
+        txt = self.lyric.get("1.0", "end")
+        try:
+            offset = float(self.offset.get() or 0)
+            if not math.isfinite(offset):
+                raise ValueError
+            self.offset_error = False
+        except ValueError:
+            offset = 0.
+            self.offset_error = True
+        segs, errs = parse_lyrics(txt, overlap=ov, offset=offset)
+        self.param_errors = [e for e in errs if " 无效（字号" in e]
+        if self.offset_error:
+            errs.insert(0,"整体偏移必须是秒数")
+        self.lyric_errors = errs
+        self.segs = segs
+        self._pv_segments = []
+        self._pv_starts = []
+        self.rows=scan_lyric_lines(txt)
+        self.draw_rows()
+        n_all = len(self.rows)
+        n_todo = max(0, n_all - len(segs))
+        msg = f"{len(segs)} 句"
+        if n_todo:
+            msg += f"，{n_todo} 行还没时间（可点拍）"
+        self.status.set(msg)
+        if errs:
+            self.log("\n".join(errs))
+        self.cur_idx = max(0,min(self.cur_idx,len(segs)-1)) if segs else -1
+        if self._pv_playing:
+            self._loop_range=self.loop_bounds()
+        self._tl_redraw()
+
+    # ---------------- 预览
+    def font_path(self):
+        return style_bank.font_path(self.font_label.get(),self.api)
+
+    def style_state(self):
+        state={k:getattr(self,k).get() for k in STYLE_KEYS}
+        state.update(ink=list(self.ink),accent=list(self.accent))
+        return state
+
+    def params(self):
+        return style_bank.render_params(self.style_state(),self.api)
+
+    def _on_resize(self, _e=None):
+        if self._prev_job:
+            self.after_cancel(self._prev_job)
+        self._prev_job = self.after(260, self.refresh_preview)
+
+    def _on_style_pick(self, _e=None):
+        """下拉选中的显示名映射回 A/B/C/D，再触发重绘。"""
+        cur = self.style_label.get()
+        for code, label in STYLE_LABELS:
+            if label == cur:
+                self.style.set(code)
+                if code == "D" and self.font_label.get() == FONT_CHOICES[0][0]:
+                    self.font_label.set(next((label for label,fn in FONT_CHOICES
+                                              if fn=="ShokakiSarari.ttf"), FONT_CHOICES[0][0]))
+                    if self.size.get() == "132":
+                        self.size.set("96")
+                break
+        self.refresh_preview()
+
+    def preview_size(self):
+        w,h=self.display_size()
+        k=min(1,1280/w,1080/h)
+        return max(2,int(w*k)//2*2),max(2,int(h*k)//2*2)
+
+    def _sync_play_btn(self):
+        self.btn_playprev.configure(image=self.icons["pause" if self._pv_playing else "play"])
+
+    def preview_toggle(self):
+        if self._pv_playing:
+            self.preview_stop()
+            self.select_time(self.playhead)
+            self.refresh_preview()
+        elif self._pv_paused_at is not None:
+            # 从暂停的地方接着播（中途改字幕/改样式都算数，时间轴没动就行）
+            self.preview_play(self._pv_paused_at)
+        else:
+            self.preview_play()
+
+    def loop_bounds(self):
+        if not self.loop_line.get() or not 0<=self.cur_idx<len(self.segs):
+            return None
+        seg=self.segs[self.cur_idx]
+        lo=max(0.,seg["t0"])
+        hi=seg["t0"]+seg["dur"]
+        if self.cur_idx+1<len(self.segs):
+            hi=min(hi,self.segs[self.cur_idx+1]["t0"])
+        if self.info["dur"]:
+            hi=min(hi,self.info["dur"])
+        return (lo,hi) if hi-lo>=.12 else None
+
+    def change_loop(self):
+        if self._pv_playing:
+            self._loop_range=self.loop_bounds()
+        self.status.set("循环本句" if self.loop_line.get() else "连续播放")
+
+    def preview_play(self, from_t=None, *, repeat=False):
+        if not self.font_path():
+            self.status.set("缺少字体文件 · "+self.font_label.get()+"    请补回或手动选择字体")
+            return
+        v = self.video.get()
+        if not v or not os.path.exists(v):
+            messagebox.showwarning("先选视频", "播放预览要用视频，先点右上角「选择视频」")
+            return
+        # 首次播放先重新解析，循环重播复用编辑器更新后的句子。
+        if not repeat:
+            self._reparse()
+        if not self.segs:
+            messagebox.showwarning("没歌词", "歌词里没有能用的句子")
+            return
+        self.cur_idx = max(0, min(len(self.segs) - 1, self.cur_idx))
+        ffmpeg = find_tool("ffmpeg")
+        if not ffmpeg:
+            messagebox.showerror("没 ffmpeg", "找不到 ffmpeg.exe")
+            return
+        if _winmm is None:
+            messagebox.showerror("用不了", "拿不到 winmm，播放预览不可用")
+            return
+
+        self.preview_stop()
+        if self.beat_mode:
+            self.beat_end()
+
+        self._loop_range=self.loop_bounds()
+        if self.loop_line.get():
+            if not self._loop_range:
+                self.status.set("本句在片外或不足 0.12 秒，无法循环")
+                return
+            lo,hi=self._loop_range
+            if repeat or from_t is None or not lo<=from_t<hi-.05:
+                from_t=lo
+        if from_t is None:
+            i = max(0, min(len(self.segs) - 1, self.cur_idx)) if self.segs else 0
+            from_t = (self.segs[i]["t0"] - 0.6) if self.segs else 0.0
+        from_t = max(0.0, float(from_t))
+
+        # 时间轴超出视频时，点播放会直接读到 EOF，画面一闪就停，用户会以为坏了。
+        # 这里先说清楚，能救就退到上一句在片内的。
+        vdur = self.info.get("dur") or 0.0
+        if vdur > 0 and self.segs and not self._loop_range:
+            over, cut = check_overrun(self.segs, vdur)
+            inside = [s for s in self.segs if s["t0"] < vdur - 0.05 and s["t0"] + s["dur"] > 0]
+            warned = False
+            if from_t >= vdur - 0.05 or not inside:
+                if not inside:
+                    messagebox.showwarning(
+                        "时间轴全在视频外",
+                        f"所有歌词都在视频范围以外，请检查整体偏移和视频时长（{fmt_mmss(vdur)}），没有能预览的内容。\n\n"
+                        "先改歌词时间，或者换一个更长的视频。")
+                    return
+                prev = inside[-1]
+                messagebox.showinfo(
+                    "这句在视频外",
+                    f"当前这句的时间超过了视频时长（{fmt_mmss(vdur)}），播不出来。\n\n"
+                    f"改成从最后一句片内歌词 {fmt_mmss(prev['t0'])}「{prev['text'][:14]}」开始播。")
+                from_t = max(0.0, prev["t0"] - 0.6)
+                warned = True
+
+            if over and not warned:
+                lines = [f"视频只有 {fmt_mmss(vdur)}，有句子的开始时间超了：", ""]
+                lines.append(f"{len(over)} 句在视频结束之后，预览时看不到：")
+                for s in over[:5]:
+                    lines.append(f"    {fmt_mmss(s['t0'])}  {s['text'][:16]}")
+                if len(over) > 5:
+                    lines.append(f"    …还有 {len(over) - 5} 句")
+                lines.append("")
+                lines.append("出片时也一样，超出部分不会出现。")
+                lines.append("要么把时间改小，要么换个更长的视频。")
+                messagebox.showwarning("时间轴超出视频", "\n".join(lines))
+            if over or cut:
+                note = f"[提示] {len(over)} 句在片外"
+                if cut:
+                    note += f"，{len(cut)} 句会显示到片尾之外（结尾那一小段会被切，正常）"
+                self.log(note)
+
+        W, H = self.preview_size()
+        self._pv_size = (W, H)
+        self._pv_ctx = R.Ctx(W, H, self.info["fps"], R.resolve_font(self.font_path()))
+        # 预览期间参数不变时，字幕解析和字体替换只做一次。
+        pv_params = self.params()
+        scale = W / max(1, self.info["w"])
+        self._pv_segments = [
+            prepare_segment(s, self.style.get(), pv_params, scale, self.kana.get(),
+                            (self.info["w"], self.info["h"]))
+            for s in self.segs
+        ]
+        self._pv_segments.sort(key=lambda s: s["t0"])
+        self._pv_starts = [s["t0"] for s in self._pv_segments]
+        self._pv_ptr = bisect.bisect_right(self._pv_starts, from_t)
+        fps = max(1.0, self.info["fps"])
+        self._pv_bytes = W * H * 3
+
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
+               "-ss", f"{from_t:.3f}", "-i", v,
+               "-vf", f"fps={fps:g},scale={W}:{H}:flags=fast_bilinear",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        self._pv_proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW)
+        self._pv_q = queue.Queue(maxsize=8)
+        threading.Thread(target=self._pv_read_loop,
+                         args=(self._pv_proc, self._pv_bytes,self._pv_q), daemon=True).start()
+        self._pv_t0 = from_t
+        self._pv_idx = 0
+        self._pv_paused_at = from_t
+        self._pv_logged_err = False
+        self._pv_playing = True
+        self._sync_play_btn()
+
+        # 没有音轨也能预览，只是静音、用系统时钟驱动画面
+        self._pv_silent = self.muted
+        if not self.muted and not self.audio_open and not self.open_audio():
+            self._pv_silent = True
+            self.log("[提示] 这个视频没有音轨，预览改成静音播放")
+        if not self._pv_silent:
+            mci(f"seek {ALIAS} to {int(from_t * 1000)}")
+            mci(f"play {ALIAS}")
+            self.btn_play.configure(text="暂停")
+        self.playing = True
+        self._pv_wall = time.monotonic()
+        self._preview_tick()
+
+    def preview_stop(self):
+        if self._pv_job is not None:
+            self.after_cancel(self._pv_job)
+            self._pv_job=None
+        self._pv_q = None
+        # 先把播放位置记下来，供「继续」使用；画面保留不清空
+        if self._pv_playing and self._pv_idx > 0:
+            try:
+                fps = max(1.0, self.info["fps"])
+                self._pv_paused_at = self._pv_t0 + (self._pv_idx - 1) / fps
+            except Exception:
+                pass
+        self._pv_playing = False
+        self._loop_range=None
+        if self._pv_proc is not None:
+            self._box=None
+            try:
+                self._pv_proc.kill()
+            except Exception:
+                pass
+            try:
+                self._pv_proc.stdout.close()
+            except Exception:
+                pass
+            self._pv_proc = None
+        if self.audio_open:
+            try:
+                mci(f"stop {ALIAS}")
+            except Exception:
+                pass
+        self.playing = False
+        self._pv_silent = False
+        try:
+            self.btn_play.configure(text="▶ 播放")
+        except Exception:
+            pass
+        self._sync_play_btn()
+        if self._pv_paused_at is not None:
+            self.play_txt.set(f"已暂停在 {fmt_mmss(self._pv_paused_at)}")
+        else:
+            self.play_txt.set("")
+
+    def _pv_read_loop(self,proc,n,q):
+        """读帧遇到背压时等待，避免丢帧后队列序号与音频时钟错位。"""
+        while self._pv_q is q:
+            try:
+                data=proc.stdout.read(n)
+            except (OSError,ValueError):
+                data=None
+            if not data or len(data)<n:
+                data=None
+            while self._pv_q is q:
+                try:
+                    q.put(data,timeout=.1)
+                    break
+                except queue.Full:
+                    continue
+            if data is None:
+                return
+
+    def _preview_tick(self):
+        self._pv_job=None
+        if not self._pv_playing:
+            return
+        proc = self._pv_proc
+        if proc is None:
+            self.preview_stop()
+            return
+        fps = max(1.0, self.info["fps"])
+        W, H = self._pv_size
+
+        # 按播放进度决定该显示第几帧，只从队列消费到那一帧，
+        # 剩下的留给下次。不能一次性搬空，否则会一口气跑到结尾。
+        if self._pv_silent:
+            pos = self._pv_t0 + (time.monotonic() - self._pv_wall)
+        else:
+            pos = self.audio_pos() / 1000.0
+        if self._loop_range and pos>=self._loop_range[1] and self._pv_idx:
+            self.preview_play(repeat=True)
+            return
+        if self._loop_range:
+            pos=min(pos,self._loop_range[1]-1e-6)
+        want = int(max(0.0, pos - self._pv_t0) * fps)
+
+        data = None
+        q = self._pv_q
+        if q is not None:
+            while self._pv_idx <= want:
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                if item is None:
+                    if self._loop_range and self._pv_idx:
+                        self.preview_play(repeat=True)
+                    else:
+                        self.preview_stop()
+                    return
+                data = item
+                self._pv_idx += 1
+
+        if data is None:
+            self._pv_job=self.after(10, self._preview_tick)
+            return
+
+        t = self._pv_t0 + (self._pv_idx - 1) / fps
+        try:
+            arr = np.frombuffer(data, np.uint8).reshape(H, W, 3)
+            bg = Image.fromarray(arr, "RGB").convert("RGBA")
+            canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            # 字号按预览尺寸等比缩小，排版比例才和成片一致。
+            # 每帧重新取参数，播放中改字号/风格能立刻看到。
+            font = self._pv_segments[0].get("params", {}).get("font") if self._pv_segments else self.font_path()
+            if not font:
+                self.preview_stop()
+                self.status.set("缺少字体文件 · "+self.font_label.get())
+                return
+            if font != self._pv_ctx.font_path:
+                self._pv_ctx = R.Ctx(W,H,fps,font)
+            # 只检查当前时间附近的句子，避免播放时每帧扫描整个字幕列表。
+            end = bisect.bisect_right(self._pv_starts, t)
+            for sg in self._pv_segments[max(0, end - 8):end]:
+                if sg["t0"] <= t < sg["t0"] + sg["dur"]:
+                    R.draw_segment(canvas, t, sg, self._pv_ctx)
+            self.display_frame(bg,canvas)
+        except Exception:
+            # 静默吞掉的话，表现是"视频在播但一个字幕都没有"，跟之前那次事故一模一样
+            if not self._pv_logged_err:
+                self._pv_logged_err = True
+                self.log("[预览错误] 字幕渲染失败，请看下面：\n" + traceback.format_exc(limit=4))
+
+        dur = self.info["dur"] or 0
+        self.play_txt.set(f"{fmt_mmss(t)} / {fmt_mmss(dur)}")
+        self._tl_update(t)
+        self._pv_job=self.after(10, self._preview_tick)
+
+    def refresh_preview(self):
+        if self._prev_job:
+            self.after_cancel(self._prev_job)
+            self._prev_job=None
+        if self._pv_playing:
+            return
+        w,h=self.info["w"],self.info["h"]
+        fps=max(1.,self.info["fps"])
+        t=self._pv_paused_at
+        if self.segs:
+            self.cur_idx=max(0,min(len(self.segs)-1,self.cur_idx))
+            seg=self.segs[self.cur_idx]
+            if t is None:
+                enter=self.params()["enter_dur"] if (seg.get("style") or self.style.get()) in ("D","M") else 1.25
+                t=seg["t0"]+min(max(1.25,enter+.04),.84*seg["dur"])
+                if self.cur_idx+1<len(self.segs):
+                    t=min(t,self.segs[self.cur_idx+1]["t0"]-.01)
+            style=seg.get("style") or self.style.get()
+            desc="手写" if style=="D" else (self.collection.get() or "自定义") if style=="M" else "旧样式 "+style
+            self.status.set(f"第 {self.cur_idx+1} / {len(self.segs)} 句    ·    {desc}    ·    {seg['dur']:.2f} 秒")
+        if not self.font_path():
+            self.status.set("缺少字体文件 · "+self.font_label.get()+"    请补回或手动选择字体")
+            self.display_frame(None,Image.new("RGBA",(w,h)))
+            return
+        t=max(0,t or 0)
+        self._tl_update(t)
+        if self.preview.winfo_width()<3:
+            return
+        try:
+            ctx=R.Ctx(w,h,fps,R.resolve_font(self.font_path()))
+            canvas=Image.new("RGBA",(w,h))
+            starts = [s["t0"] for s in self.segs]
+            end = bisect.bisect_right(starts, t)
+            for s in self.segs[max(0, end - 8):end]:
+                if s["t0"]<=t<s["t0"]+s["dur"]:
+                    resolved=prepare_segment(s,self.style.get(),self.params(),kana=self.kana.get())
+                    if resolved.get("missing"):
+                        self.status.set(f"当前字体缺字 · {resolved['missing']}    请检查原文或整句字体")
+                    elif resolved.get("readings"):
+                        self.status.set("同字体转假名 · " + "、".join(resolved["readings"]))
+                    R.draw_segment(canvas,t,resolved,ctx)
+            self.display_frame(None if self.checker else self._bg(t),canvas)
+        except Exception:
+            self.status.set("预览出错，请在视图菜单查看日志")
+            self.log("[预览出错]\n"+traceback.format_exc(limit=4))
+
+    def _bg(self, t):
+        v = self.video.get()
+        if not v or not os.path.exists(v):
+            return None
+        key = (v,round(t * self.info["fps"], 3))
+        if key in self._bg_cache:
+            self._bg_cache.move_to_end(key)
+            return self._bg_cache[key]
+        tmp = os.path.join(tempfile.gettempdir(), f"subs_bg_{abs(hash(key)) % 10 ** 8}.png")
+        ok = grab_frame(v, t, tmp)
+        img = None
+        if ok and os.path.exists(tmp):
+            try:
+                img = Image.open(tmp).copy()
+            except Exception:
+                img = None          # 抽帧文件损坏时不能让异常冒到刷新流程里去
+        if ok:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if img is not None:
+            size = img.width * img.height * len(img.getbands())
+            # 大图按实际像素内存计费，优先淘汰最久未使用的底图。
+            while self._bg_cache and self._bg_cache_bytes + size > self._bg_cache_limit:
+                _, old = self._bg_cache.popitem(last=False)
+                self._bg_cache_bytes -= old.width * old.height * len(old.getbands())
+            if size <= self._bg_cache_limit:
+                self._bg_cache[key] = img
+                self._bg_cache_bytes += size
+        return img
+
+    # ---------------- 出片
+    def validate_only(self):
+        self._reparse()
+        if not self.segs:
+            messagebox.showwarning("没内容", "歌词里没有能用的句子")
+            return
+        msg = [f"共 {len(self.segs)} 句，首句 {self.segs[0]['t0']:.2f}s，"
+               f"末句 {self.segs[-1]['t0']:.2f}s + {self.segs[-1]['dur']:.2f}s"]
+        over, cut = check_overrun(self.segs, self.info["dur"])
+        if over:
+            msg.append(f"[超出] {len(over)} 句在视频结束之后，不会显示：")
+            for s in over[:5]:
+                msg.append(f"    {fmt_mmss(s['t0'])}  {s['text'][:16]}")
+            if len(over) > 5:
+                msg.append(f"    …还有 {len(over) - 5} 句")
+        if cut:
+            msg.append(f"[截断] {len(cut)} 句会在视频结尾被切断")
+        msg.extend(self.lyric_errors[:6])
+        gaps = []
+        for a, b in zip(self.segs, self.segs[1:]):
+            if b["t0"] - (a["t0"] + a["dur"]) > 0.05:
+                gaps.append(f"  {a['text'][:12]} 之后空 {b['t0'] - (a['t0'] + a['dur']):.2f}s")
+        if gaps:
+            msg.append("有缝（会闪空帧）：\n" + "\n".join(gaps[:8]))
+        bad = [s for s in self.segs if s["t0"] < 0 or s["dur"] <= 0]
+        if bad:
+            msg.append(f"{len(bad)} 句时间为负或时长为 0")
+        messagebox.showinfo("歌词体检", "\n".join(msg))
+
+    def _paths_for(self, out_dir, name, formats):
+        """按要输出的格式，算出会落到磁盘上的所有路径。"""
+        ps = []
+        if "prores" in formats:
+            ps.append(os.path.join(out_dir, name + "_layer_4444.mov"))
+        if "webm" in formats:
+            ps.append(os.path.join(out_dir, name + "_layer_vp9.webm"))
+        if "preview" in formats:
+            ps.append(os.path.join(out_dir, name + "_preview.mp4"))
+        if "burned_mov" in formats:
+            ps.append(os.path.join(out_dir, name + "_burned.mov"))
+        if "png" in formats:
+            ps.append(os.path.join(out_dir, name + "_png"))
+        return ps
+
+    def _resolve_name(self, out_dir, name, formats):
+        """目标已存在同名文件时，让用户选覆盖还是改名。返回最终名字，取消返回 None。"""
+        clash = [p for p in self._paths_for(out_dir, name, formats) if os.path.exists(p)]
+        if not clash:
+            return name
+
+        head = "\n".join("    " + os.path.basename(p) for p in clash[:6])
+        if len(clash) > 6:
+            head += f"\n    …还有 {len(clash) - 6} 个"
+        ans = messagebox.askyesnocancel(
+            "已经有同名文件",
+            f"这个目录里已经有这些文件了：\n\n{head}\n\n"
+            "「是」覆盖它们\n"
+            "「否」自动改个名（加 _2、_3），旧的不动\n"
+            "「取消」先不出片")
+        if ans is None:
+            return None
+        if ans:
+            self.log(f"[提示] 将覆盖 {len(clash)} 个同名文件")
+            return name
+
+        n = 2
+        while True:
+            cand = f"{name}_{n}"
+            if not any(os.path.exists(p) for p in self._paths_for(out_dir, cand, formats)):
+                self.log(f"[提示] 改名输出：{cand}")
+                return cand
+            n += 1
+            if n > 999:
+                messagebox.showerror("改不出名字", "同名文件太多了，手动换个文件名吧")
+                return None
+
+    def start(self):
+        if self.beat_mode:
+            self.beat_end()
+        if self._running:
+            return
+        if self._pv_playing:
+            self.preview_stop()
+        v = self.video.get()
+        if not v or not os.path.exists(v):
+            messagebox.showwarning("还没选视频", "先选一个视频文件")
+            return
+        self._reparse()
+        if not self.segs:
+            messagebox.showwarning("没歌词", "歌词里没有能用的句子")
+            return
+        if self.offset_error or self.param_errors:
+            messagebox.showwarning("请检查参数", "整体偏移必须是秒数" if self.offset_error else "\n".join(self.param_errors[:8]))
+            return
+        if not self.font_path():
+            messagebox.showwarning("缺少字体文件", "请补回工程指定的字体，或手动选择整句字体。")
+            return
+        params = self.params()
+        issues = []
+        for i,seg in enumerate(self.segs,1):
+            line = prepare_segment(seg,self.style.get(),params,kana=self.kana.get())
+            if line.get("missing"):
+                issues.append(f"第 {i} 句 · {line['missing']}")
+        if issues:
+            msg = "\n".join(issues[:8]) + f"\n共 {len(issues)} 句仍有缺字，可能出现空白或方框。\n保留当前字体继续导出？"
+            if not messagebox.askyesno("请检查缺字",msg,default="no"):
+                return
+        before = [s for s in self.segs if s["t0"] + s["dur"] <= 0]
+        if before and not messagebox.askyesno("整体偏移",f"{len(before)} 句完全在片头之前，继续出片？"):
+            return
+        out = self.out_dir.get().strip()
+        if not out:
+            out = os.path.join(os.path.dirname(v), "subs_out")
+            self.out_dir.set(out)
+        name = (self.name.get() or "subs").strip()
+        if not name or re.search(r'[\\/:*?"<>|]',name) or name in (".",".."):
+            messagebox.showwarning("文件名无效", "请填不含路径的文件名")
+            return
+        # Windows 全路径上限 260 字符，名字太长会导致 ffmpeg 写不进去
+        if len(name) > 60:
+            name = name[:60]
+            self.name.set(name)
+            self.log(f"[提示] 文件名太长，已截断为前 60 个字：{name}")
+        end = self.info["dur"] or (self.segs[-1]["t0"] + self.segs[-1]["dur"] + 0.5)
+
+        formats = []
+        if self.fmt_prores.get():
+            formats.append("prores")
+        if self.fmt_webm.get():
+            formats.append("webm")
+        if self.fmt_png.get():
+            formats.append("png")
+        if self.fmt_preview.get():
+            formats.append("preview")
+        if self.fmt_burned.get():
+            formats.append("burned_mov")
+        if not formats:
+            messagebox.showwarning("没选格式", "至少要勾一种输出格式")
+            return
+
+        # 时间轴超出视频：超出部分不会出现在成片里，必须报警，不能默默吞掉。
+        # 只对「整句在片外」报警：「句子起点在片内、时长延伸到片尾之外」
+        # 是正常现象，观众看到的就是字幕在视频结束时消失，不用打扰用户。
+        vdur = self.info["dur"]
+        over, cut = check_overrun(self.segs, vdur)
+        if over:
+            msg = [f"{len(over)} 句的开始时间在视频结束之后，"
+                   f"不会出现在成片里（视频只有 {fmt_mmss(vdur)}）："]
+            for s in over[:6]:
+                msg.append(f"    {fmt_mmss(s['t0'])}  {s['text'][:18]}")
+            if len(over) > 6:
+                msg.append(f"    …还有 {len(over) - 6} 句")
+            msg.append("")
+            msg.append("成片时长会是视频的长度，超出部分直接没有。")
+            msg.append("一般说明时间轴写错了（点拍点晚了、多了句子），建议先改。")
+            msg.append("")
+            msg.append("还是继续出片？")
+            self.log(f"[警告] {len(over)} 句的开始时间超出视频")
+            if not messagebox.askyesno("时间轴超出视频", "\n".join(msg)):
+                return
+        if cut:
+            self.log(f"[提示] {len(cut)} 句会显示到片尾之外，结尾那一小段会被切掉（正常，不用管）")
+
+        # 同名文件必须先问清楚，不能拿 -y 静默盖掉上一次的成果
+        name = self._resolve_name(out, name, formats)
+        if name is None:
+            return
+
+        opts = {
+            "video": v, "segs": self.segs,
+            "w": self.info["w"], "h": self.info["h"], "fps": self.info["fps"],
+            "start": 0.0, "end": end,
+            "style": self.style.get(), "params": self.params(),
+            "out_dir": out, "name": name,
+            "font": self.font_path(), "kana": bool(self.kana.get()), "crf": 18,
+            "formats": formats,
+        }
+
+        self._running = True
+        self._cancel = False
+        self.btn_go.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.pbar.configure(value=0)
+        n = int(round((end - 0) * self.info["fps"]))
+        self.log(f"开始：{self.info['w']}×{self.info['h']} {self.info['fps']:g}fps "
+                 f"共 {n} 帧（{end:.1f}s），{len(self.segs)} 句")
+
+        def work():
+            try:
+                res = render_job(
+                    opts,
+                    on_log=lambda s: self._q.put(("log", s)),
+                    on_progress=lambda d, t: self._q.put(("prog", d, t)),
+                    should_cancel=lambda: self._cancel,
+                )
+                self._q.put(("done", res))
+            except Exception:
+                self._q.put(("err", traceback.format_exc()))
+
+        self._worker = threading.Thread(target=work, daemon=True)
+        self._worker.start()
+
+    def stop(self):
+        self._cancel = True
+        self.status.set("正在取消…")
+
+    def open_out(self):
+        # 优先打开上一次真正出片的位置。out_dir 输入框可能已经被改成别处，
+        # 按它打开会出现「打开是空的」这种误会。
+        d = getattr(self, "last_out", None) or self.out_dir.get()
+        if d and os.path.isdir(d):
+            try:
+                os.startfile(d)
+            except Exception as e:
+                messagebox.showerror("打不开", str(d) + chr(10) + chr(10) + str(e))
+        else:
+            messagebox.showinfo("还没生成", "还没有出过片，或者那个目录已经不在了")
+
+    def log(self, s):
+        self.logbox.configure(state="normal")
+        self.logbox.insert("end", s.rstrip() + "\n")
+        self.logbox.see("end")
+        self.logbox.configure(state="disabled")
+
+    def _pump(self):
+        try:
+            while True:
+                item = self._q.get_nowait()
+                kind = item[0]
+                if kind == "wave":
+                    if item[1] is self.wave_cancel:
+                        self.wave=item[2]
+                        self.wave_msg="无可用音轨"
+                        self._tl_redraw()
+                elif kind == "log":
+                    self.log(item[1])
+                elif kind == "prog":
+                    d, t = item[1], item[2]
+                    self.pbar.configure(value=d * 100.0 / t)
+                    self.pbar_txt.configure(text=f"{d}/{t} 帧  {d * 100 // t}%")
+                    self.status.set(f"渲染中 {d * 100 // t}%")
+                elif kind == "done":
+                    self._finish(item[1])
+                elif kind == "err":
+                    self._running = False
+                    self.btn_go.configure(state="normal")
+                    self.btn_stop.configure(state="disabled")
+                    self.status.set("出错")
+                    self.log(item[1])
+                    messagebox.showerror("出片失败", item[1].strip().splitlines()[-1][:300])
+        except queue.Empty:
+            pass
+        self.after(80, self._pump)
+
+    def _finish(self, res):
+        self._running = False
+        self.btn_go.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        if not res:
+            self.pbar.configure(value=0)
+            self.pbar_txt.configure(text="")
+            self.status.set("已取消")
+            return
+        self.pbar.configure(value=100)
+        self.pbar_txt.configure(text="100%")
+        self.status.set("完成")
+        labels = {"prores": "ProRes 4444 真 alpha", "webm": "VP9 透明，利剪映",
+                  "png": "PNG 序列目录", "preview": "烧好字幕的成片 H.264",
+                  "burned": "烧好字幕的成片 ProRes 422"}
+        for k, path in res.items():
+            self.log(f"{labels.get(k, k)} → {path}")
+
+        # 出片报成功但文件不在磁盘上，必须当场戳穿，不能让人白等一场
+        missing = [p for p in res.values() if not os.path.exists(p)]
+        if missing:
+            messagebox.showerror(
+                "文件没写出来",
+                "出片报告成功，但这些文件在磁盘上找不到：\n\n"
+                + "\n".join(missing)
+                + "\n\n可能是杀毒软件拦了，或者磁盘满了。")
+            self.log("[错误] 输出文件不存在：" + " | ".join(missing))
+            return
+
+        self.last_out = os.path.dirname(next(iter(res.values())))
+        lines = "\n".join(f"{os.path.basename(p)}\n    {p}" for p in res.values())
+        # 只出 PNG 序列时，落地的是一堆帧目录，直接进目录里看才有意义
+        dirs_only = all(os.path.isdir(p) for p in res.values())
+        target = next(iter(res.values())) if dirs_only else self.last_out
+        if messagebox.askyesno("出片完成", f"出来了：\n\n{lines}\n\n要打开所在文件夹吗？"):
+            try:
+                os.startfile(target)
+            except Exception as e:
+                self.log(f"打开目录失败：{e}")
+
+
+# --------------------------------------------------------------- 自检
+_test_dir = None
+
+
+def test_video():
+    """独立于本机素材库，移动到另一台电脑后也能完成验收。"""
+    global _test_dir
+    if _test_dir is None:
+        _test_dir = tempfile.TemporaryDirectory()
+    path = os.path.join(_test_dir.name,"source.mp4")
+    if not os.path.isfile(path):
+        subprocess.run([find_tool("ffmpeg"), "-loglevel","error","-f","lavfi","-i",
+                        "color=c=0x17171b:s=852x480:r=25:d=3","-c:v","libx264",path],
+                       check=True, creationflags=CREATE_NO_WINDOW)
+    return path
+
+
+def selftest():
+    """不弹界面，跑一遍完整管线，验证渲染和编码都通。"""
+    video = test_video()
+    info = probe_video(video)
+    print("probe:", info)
+    segs, errs = parse_lyrics("[00:00.30] テスト一行目\n[00:01.20] テスト二行目 @D")
+    print("parse:", len(segs), "句", errs)
+    out = _test_dir.name
+    opts = {
+        "video": video, "segs": segs,
+        "w": info["w"], "h": info["h"], "fps": info["fps"],
+        "start": 0.0, "end": min(3.0, info["dur"] or 3.0),
+        "style": "A",
+        "params": {"size": 120, "y": 0.82, "accent": (200, 16, 46), "rule": True,
+                   "font": os.path.join(FONT_DIR, "ShokakiSarari.ttf")},
+        "out_dir": out, "name": "selftest",
+        "font": os.path.join(FONT_DIR, "ShokakiSarari.ttf"), "kana": True, "crf": 20,
+        "formats": ["prores", "preview"],
+    }
+    res = render_job(opts, on_log=print,
+                     on_progress=lambda d, t: print(f"\r  {d}/{t}", end="", flush=True))
+    print()
+    if not res:
+        print("取消")
+        return 1
+    for k, v in res.items():
+        print(k, v, os.path.getsize(v), "bytes")
+    ffprobe = find_tool("ffprobe")
+    if ffprobe and "prores" in res:
+        r = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=codec_name,pix_fmt,width,height,nb_frames",
+                            "-of", "csv=p=0", res["prores"]], capture_output=True,
+                           text=True, errors="replace")
+        print("layer probe:", r.stdout.strip())
+    return 0
+
+
+def smoke():
+    """只建窗口（隐藏），检查界面能搭起来。顺带把主题状态打出来给 selftest 用。"""
+    app = App(quiet=True)
+    app.update_idletasks()
+    app.update()
+    try:
+        st = ttk.Style(app)
+        tname = st.theme_use()
+        bg = st.lookup("TFrame", "background")
+    except Exception:
+        tname, bg = "?", "?"
+    print("smoke ok: segs=", len(app.segs), "logbox=", bool(app.logbox),
+          "fonts=", len(FONT_CHOICES))
+    print("theme=", tname, "| palette=", app._P is not None, "| bg=", bg)
+    app.destroy()
+    return 0
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    if "--smoke" in sys.argv:
+        sys.exit(smoke())
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    def _hook(t, v, tb):
+        text = "".join(traceback.format_exception(t, v, tb))
+        try:
+            messagebox.showerror("字幕工具启动失败", text[-1500:])
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+    try:
+        App().mainloop()
+    except Exception:
+        _hook(*sys.exc_info())

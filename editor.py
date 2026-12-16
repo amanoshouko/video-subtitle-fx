@@ -1,0 +1,497 @@
+"""字幕工具的编辑命令、工程、样式预设和字体菜单。"""
+import json
+import os
+import tempfile
+import style_bank
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk, filedialog, messagebox
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+# 无这些字段的工程使用原来的匀速、白色光晕和无衬底效果。
+OLD_PEN = dict(natural=False,texture="柔光",edge="无",shade="#0e121d",
+               spacing="1.5",slant="12",opacity="94")
+STYLE_KEYS = ("style", "font_label", "size", "pos_x", "pos_y", "vertical",
+              "hand_style", "cross_join", "thickness", "rule", "kana", "write_on",
+              "write_dur", "enter_dur", "exit_dur", "overlap", *OLD_PEN, *style_bank.DEFAULTS)
+TIMING_KEYS = ("offset", "lead")
+OUTPUT_KEYS = ("name", "out_dir", "fmt_prores", "fmt_webm", "fmt_png",
+               "fmt_preview", "fmt_burned")
+
+
+def write_json(path, data):
+    """同目录落临时文件，完整写入后才替换旧工程。"""
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class EditorMixin:
+    def init_editor(self, folder, fonts, styles, split_suffix):
+        self.fonts = fonts
+        self.styles = dict(styles)
+        self.split_suffix = split_suffix
+        self.root_dir = Path(folder)
+        self.preset_path = self.root_dir / "presets.json"
+        self.project_path = None
+        self._history_job = None
+        self._restoring = False
+        self._undo, self._redo = [], []
+        self._last = self.snapshot()
+        self._saved = self.project_data()
+        self._cursor = "1.0"
+        self._font_images = {}
+        self._menu = None
+        self._line = 1
+        self.lyric.mark_set("insert", "1.0")
+        self.read_line()
+        self.lyric.edit_modified(False)
+        self.lyric.text.bind("<<Modified>>", self.text_changed)
+        self.lyric.text.bind("<ButtonRelease-1>", self.read_line, add="+")
+        for key in STYLE_KEYS + TIMING_KEYS:
+            getattr(self, key).trace_add("write", self.schedule_edit)
+        try:
+            self.preset_combo.configure(values=list(self.read_presets()))
+        except (ValueError, OSError, TypeError) as e:
+            self.log(f"读取预设失败 · {e}")
+        bindings = {"<Control-z>": self.undo, "<Control-y>": self.redo,
+                    "<Control-s>": self.save_project, "<Control-o>": self.open_project,
+                    "<Control-Shift-S>": lambda:self.save_project(True),
+                    "<Control-g>": self.show_gallery, "<F1>": self.show_help, "<F5>": self.preview_toggle,
+                    "<Alt-Up>":lambda:self.step(-1), "<Alt-Down>":lambda:self.step(1)}
+        for key, action in bindings.items():
+            def run(event, fn=action):
+                fn()
+                return "break"
+            self.bind(key, run)
+            self.lyric.text.bind(key, run)
+
+    def read_line(self, event=None):
+        self._line = int(self.lyric.index("insert").split(".")[0])
+        if self.lyric.get("1.0","end-1c") == self._last["lyrics"]:
+            self._cursor = self.lyric.index("insert")
+        line = self.lyric.get(f"{self._line}.0", f"{self._line}.end")
+        params = self.split_suffix(line)[3]
+        self.draw_rows(True)
+        self.line_title.set(f"第 {self._line} 行  ·  留空跟随全局")
+        for k,v in self.line_fields.items():
+            v.set(str(params.get(k,"")))
+
+    def apply_line(self):
+        if self.beat_mode:
+            return
+        line = self.lyric.get(f"{self._line}.0", f"{self._line}.end")
+        body, _, style, _, _ = self.split_suffix(line)
+        if not body or body.startswith("#"):
+            self.status.set("请先在歌词中选中要调整的一行")
+            return
+        suffix = (" @" + style) if style else ""
+        for key, var in self.line_fields.items():
+            raw = var.get().strip()
+            if raw:
+                try:
+                    value = int(raw) if key == "size" else float(raw)
+                    lo, hi = (8,400) if key == "size" else (0,1)
+                    if not lo <= value <= hi:
+                        raise ValueError
+                except (ValueError, OverflowError):
+                    messagebox.showwarning("本行参数", "横向和纵向填 0~1，字号填 8~400 的整数")
+                    return
+                suffix += f" @{key}={value}"
+        self.commit_edit()
+        self.lyric.replace(f"{self._line}.0", f"{self._line}.end", body+suffix)
+        self.lyric.mark_set("insert", f"{self._line}.0")
+        self.commit_edit()
+        self.redraw_editor()
+
+    def snapshot(self):
+        params = {k:getattr(self,k).get() for k in STYLE_KEYS + TIMING_KEYS}
+        params.update(ink=list(self.ink), accent=list(self.accent))
+        return {"lyrics":self.lyric.get("1.0","end-1c"), "params":params}
+
+    def text_changed(self, event):
+        if self.lyric.edit_modified():
+            self.lyric.edit_modified(False)
+            if not self.beat_mode:
+                self.schedule_edit()
+
+    def schedule_edit(self, *_):
+        if self._restoring:
+            return
+        if self._history_job:
+            self.after_cancel(self._history_job)
+        self._history_job = self.after(360,self.finish_edit)
+
+    def finish_edit(self):
+        self._history_job = None
+        text_changed = self.lyric.get("1.0","end-1c") != self._last["lyrics"]
+        changed = self.commit_edit()
+        if changed and not self.beat_mode:
+            self.redraw_editor(update_line=text_changed)
+
+    def commit_edit(self):
+        cur = self.snapshot()
+        changed = cur != self._last
+        if changed:
+            self._undo.append((self._last, self._cursor))
+            del self._undo[:-80]
+            self._redo.clear()
+            self._last = cur
+        self._cursor = self.lyric.index("insert")
+        return changed
+
+    def redraw_editor(self, update_line=True):
+        self._reparse()
+        if update_line:
+            self.read_line()
+        for i, s in enumerate(self.segs):
+            if s["_line"] == self._line:
+                self.cur_idx = i
+                break
+        if not self._pv_playing:
+            self.refresh_preview()
+
+    def validate_settings(self, params, keys):
+        if not isinstance(params, dict):
+            raise ValueError("缺少参数表")
+        if "motion" in keys:
+            for key,default in style_bank.DEFAULTS.items():
+                params.setdefault(key,default)
+        if "natural" in keys:
+            for field,value in OLD_PEN.items():
+                params.setdefault(field,value)
+        if "cross_join" in keys:
+            params.setdefault("cross_join",False)  # 旧工程与预设保留原来的字距和断笔。
+        for key in keys:
+            if type(params.get(key)) != type(getattr(self,key).get()):
+                raise ValueError(f"参数缺失或格式不对 · {key}")
+        if "style" in keys:
+            if (params["motion"] not in style_bank.MOTIONS or params["out_motion"] not in style_bank.EXITS
+                    or params["arrangement"] not in ("横排","斜排","自由")):
+                raise ValueError("未知的动画或排版选项")
+            if params["edge"] not in ("无","柔影","描边") or params["texture"] not in style_bank.TEXTURES:
+                raise ValueError("未知的笔迹效果")
+            shade=params["shade"]
+            if len(shade)!=7 or shade[0]!="#" or any(c not in "0123456789abcdefABCDEF" for c in shade[1:]):
+                raise ValueError("描边色格式应为 #RRGGBB")
+            if params["style"] not in self.styles:
+                raise ValueError("未知样式")
+            for k in ("ink","accent"):
+                rgb = params.get(k)
+                if not isinstance(rgb,list) or len(rgb)!=3 or any(
+                        type(v)!=int or not 0<=v<=255 for v in rgb):
+                    raise ValueError("颜色应为三个 RGB 数值")
+
+    def restore(self, state, cursor="1.0"):
+        self._restoring = True
+        try:
+            p = state["params"]
+            for k in STYLE_KEYS + TIMING_KEYS:
+                getattr(self,k).set(p[k])
+            self.style_label.set(self.styles[p["style"]])
+            if self.font_label.get() not in dict(self.fonts):
+                self.log("缺少字体 · "+self.font_label.get()+"，请补回文件或手动选择字体")
+            self.ink, self.accent = tuple(p["ink"]), tuple(p["accent"])
+            self.ink_btn.configure(bg="#%02x%02x%02x"%self.ink)
+            self.legacy_color.configure(bg="#%02x%02x%02x"%self.accent)
+            self.accent_btn.configure(bg="#%02x%02x%02x"%self.accent)
+            try:
+                self.y_scale.set(max(0,min(1,float(p["pos_y"]))))
+                self.pos_y.set(p["pos_y"])
+            except ValueError:
+                pass
+            if self.lyric.get("1.0","end-1c") != state["lyrics"]:
+                self.lyric.replace("1.0","end-1c",state["lyrics"])
+            self.lyric.mark_set("insert",cursor)
+            self.lyric.see("insert")
+            self._last = self.snapshot()
+            self._cursor = self.lyric.index("insert")
+        finally:
+            self._restoring = False
+        self.redraw_editor()
+
+    def history(self, src, dest):
+        if self.beat_mode:
+            self.status.set("点拍中按 Backspace 退一句")
+            return
+        self.commit_edit()
+        if src:
+            dest.append((self._last,self._cursor))
+            self.restore(*src.pop())
+
+    def undo(self):
+        self.history(self._undo,self._redo)
+
+    def redo(self):
+        self.history(self._redo,self._undo)
+
+    def project_data(self):
+        return dict(self.snapshot(), format="subtitle-studio/1", video=self.video.get(),
+                    output={k:getattr(self,k).get() for k in OUTPUT_KEYS})
+
+    def save_project(self, save_as=False):
+        path = None if save_as else self.project_path
+        if not path:
+            path = filedialog.asksaveasfilename(title="保存工程", defaultextension=".json",
+                                              filetypes=[("字幕工程","*.json")])
+        if not path:
+            return False
+        try:
+            self.commit_edit()
+            data = self.project_data()
+            write_json(path,data)
+        except (ValueError,OSError) as e:
+            messagebox.showerror("工程未保存",str(e))
+            return False
+        self.project_path, self._saved = path, data
+        self.project_title.set(Path(path).name+"  ▾")
+        self.title(f"{Path(path).stem}  ·  字幕工具")
+        self.status.set(f"已保存 {Path(path).name}")
+        return True
+
+    def can_leave(self):
+        if self.project_data() == self._saved:
+            return True
+        choice = messagebox.askyesnocancel("工程尚未保存","保存当前修改吗？")
+        return choice is False or (choice is True and self.save_project())
+
+    def open_project(self):
+        if self._running or self.beat_mode:
+            self.status.set("请先结束出片或点拍")
+            return
+        path = filedialog.askopenfilename(title="打开工程", filetypes=[("字幕工程","*.json")])
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text("utf-8-sig"))
+            if (not isinstance(data,dict) or data.get("format")!="subtitle-studio/1"
+                    or not isinstance(data.get("lyrics"),str) or not isinstance(data.get("video"),str)):
+                raise ValueError("请选择由「保存工程」生成的 JSON")
+            self.validate_settings(data.get("params"), STYLE_KEYS+TIMING_KEYS)
+            self.validate_settings(data.get("output"), OUTPUT_KEYS)
+        except (ValueError,OSError,TypeError) as e:
+            messagebox.showerror("工程未打开",str(e))
+            return
+        if not self.can_leave():
+            return
+        self.preview_stop()
+        if self.audio_open:
+            self.beat_end()
+        self._pv_paused_at = None
+        self._sync_play_btn()
+        self._bg_cache.clear()
+        self._bg_cache_bytes = 0
+        self.stop_wave()
+        self.start_sec=0.
+        self.filter.set("")
+        video = data["video"]
+        self.cur_idx = 0
+        if video and os.path.isfile(video):
+            self.load_video(video)
+        else:
+            self.video.set("")
+            self.info = dict(w=1920,h=1080,fps=25.,dur=0.)
+            self.meta_txt.set("素材丢失，请重新选择" if video else "未选视频")
+            if video:
+                self.log("找不到视频 · "+video)
+        for k in OUTPUT_KEYS:
+            getattr(self,k).set(data["output"][k])
+        self.restore(data)
+        if self.segs:
+            self.lyric.mark_set("insert", f'{self.segs[0]["_line"]}.0')
+            self.read_line()
+            self._tl_redraw()
+        self.project_path, self._saved = path, self.project_data()
+        self.project_title.set(Path(path).name+"  ▾")
+        self.title(f"{Path(path).stem}  ·  字幕工具")
+        self._undo.clear()
+        self._redo.clear()
+
+    def read_presets(self):
+        if not self.preset_path.exists():
+            return {}
+        data = json.loads(self.preset_path.read_text("utf-8-sig"))
+        if not isinstance(data,dict):
+            raise ValueError("预设文件格式错误")
+        for p in data.values():
+            self.validate_settings(p,STYLE_KEYS)
+        return data
+
+    def save_preset(self):
+        name = self.preset_name.get().strip()
+        if not name:
+            self.status.set("请在预设下拉框中输入名称")
+            self.preset_combo.focus_set()
+            return
+        try:
+            data = self.read_presets()
+            if name in data and not messagebox.askyesno("覆盖预设", f"更新「{name}」？"):
+                return
+            p = self.snapshot()["params"]
+            data[name] = {k:p[k] for k in STYLE_KEYS+("ink","accent")}
+            write_json(self.preset_path, data)
+            self.preset_combo.configure(values=list(data))
+            self.status.set("已存预设 · "+name)
+        except (ValueError,OSError,TypeError) as e:
+            messagebox.showerror("预设未保存",str(e))
+
+    def apply_collection(self,name):
+        if self.beat_mode:
+            self.status.set("请先结束点拍")
+            return
+        self.commit_edit()
+        state=self.snapshot()
+        family="手写" if name in self.api.PENS else name
+        state["params"].update(style_bank.patch(family,self.api))
+        if name in self.api.PENS:
+            state["params"].update(self.api.PENS[name])
+        self.restore_preset(state)
+        self.inspector.yview_moveto(0)
+        self.settings_tab(0)
+        self.status.set("已套用「"+name+"」 · 保留原文、位置和字号")
+
+    def apply_pen(self,name):
+        if self.beat_mode:
+            return
+        self.commit_edit()
+        state=self.snapshot()
+        state["params"].update(self.api.PENS[name],style="D",font_label=self.api.HAND_FONT,
+                               natural=True,write_on=True,motion="书写",collection="手写")
+        self.restore_preset(state)
+
+    def apply_preset(self):
+        try:
+            p = self.read_presets()[self.preset_name.get().strip()]
+        except (ValueError,OSError,TypeError,KeyError) as e:
+            messagebox.showerror("预设未载入",str(e))
+            return
+        self.commit_edit()
+        state = self.snapshot()
+        state["params"].update({k:p[k] for k in STYLE_KEYS+("ink","accent")})
+        self.restore_preset(state)
+
+    def restore_preset(self,state):
+        if state != self._last:
+            self._undo.append((self._last,self._cursor))
+            del self._undo[:-80]
+            self._redo.clear()
+            self.restore(state,self._cursor)
+
+    def font_image(self, fn):
+        fn = fn or "NotoSerifSC-VF.ttf"
+        if fn not in self._font_images:
+            img = Image.new("RGBA",(145,38))
+            font = ImageFont.truetype(str(self.root_dir/"assets"/"fonts"/fn),26)
+            ImageDraw.Draw(img).text((72,19),"あのひかり",fill=self._P.FG,font=font,anchor="mm")
+            self._font_images[fn] = ImageTk.PhotoImage(img,master=self)
+        return self._font_images[fn]
+
+    def font_popup(self, event=None):
+        if self._menu and self._menu.winfo_exists():
+            self._menu.destroy()
+            return "break"
+        p = self._P
+        cb = self.font_combo
+        win = self._menu = tk.Toplevel(self)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.transient(self)
+        style = ttk.Style(self)
+        style.configure("Fonts.Treeview",rowheight=43,background=p.CARD_HI,
+                        fieldbackground=p.CARD_HI,foreground=p.FG,borderwidth=0)
+        style.map("Fonts.Treeview",background=[("selected",p.ACCENT_D)],
+                  foreground=[("selected",p.FG)])
+        tree = ttk.Treeview(win, show="tree", selectmode="browse",
+                            style="Fonts.Treeview", height=7)
+        tree.column("#0",width=375)
+        if self.segs:
+            tree.configure(columns=("coverage",))
+            tree.column("coverage",width=100,anchor="center")
+            text = self.segs[min(max(0,self.cur_idx),len(self.segs)-1)]["text"]
+            kana = self.kana.get()
+            def assess(index=0):
+                if not win.winfo_exists() or index>=len(self.fonts):
+                    return
+                path=style_bank.font_path(self.fonts[index][0],self.api)
+                note="文件缺失"
+                if path:
+                    _,readings,missing=self.api._font_text(text,path,kana)
+                    note=f"本句缺 {len(missing)} 字" if missing else "需转假名" if readings else "本句齐全"
+                tree.set(str(index),"coverage",note)
+                self.after(5,assess,index+1)
+            self.after(5,assess)
+        bar = ttk.Scrollbar(win,command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        tree.pack(side="left",expand=True,fill="both")
+        bar.pack(side="right",fill="y")
+        for i,(name,fn) in enumerate(self.fonts):
+            try:
+                thumb = self.font_image(fn)
+            except OSError:
+                thumb = ""
+            tree.insert("","end",iid=str(i),image=thumb,text="   "+name)
+        selected = str(max(0,cb.current()))
+        tree.selection_set(selected)
+        tree.focus(selected)
+        win.update_idletasks()
+        w,h = win.winfo_reqwidth(),win.winfo_reqheight()
+        x = cb.winfo_rootx()+cb.winfo_width()-w
+        y = cb.winfo_rooty()+cb.winfo_height()
+        if y+h > self.winfo_screenheight():
+            y = cb.winfo_rooty()-h
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        def pick(e):
+            item = tree.identify_row(e.y) if e.keysym != "Return" else tree.focus()
+            if item:
+                cb.current(int(item))
+                win.destroy()
+                self.refresh_preview()
+        tree.bind("<ButtonRelease-1>",pick)
+        tree.bind("<Return>",pick)
+        win.bind("<Escape>",lambda e:win.destroy())
+        win.bind("<FocusOut>",lambda e:win.after_idle(
+            lambda:win.destroy() if win.winfo_exists() and win.focus_displayof() not in (tree,bar) else None))
+        win.deiconify()
+        tree.focus_set()
+        tree.see(selected)
+        return "break"
+
+    def show_help(self):
+        win = tk.Toplevel(self)
+        win.title("字幕工具 · 帮助与快捷键")
+        win.transient(self)
+        win.configure(bg=self._P.BG)
+        win.bind("<Escape>",lambda e:win.destroy())
+        for title,body in [
+            ("工程与编辑", "Ctrl+O  打开工程      Ctrl+S  保存      Ctrl+Shift+S  另存为\n"
+             "Ctrl+Z / Ctrl+Y  撤销与重做歌词和样式      F1  帮助\n"
+             "F5  播放或暂停      Alt+↑ / ↓  上句或下句"),
+            ("工作台", "双击逐句列表进入原文。Ctrl+F 查找，Ctrl+E 导出，F11 专注预览。\n"
+             "在画面上拖动本句。时间轴点击定位，拖动色块改起点，滚轮平移，Ctrl+滚轮缩放。\n"
+             "分割按播放头比例拆字，吸附靠近播放头或声音起点。自动对齐仅找本句附近的声音突增。"),
+            ("风格库", "Ctrl+G 选择风格，悬停看动画。套用后可改字体、排版、入场、退场和质感。\n"
+             "强调词填写要变色的原文片段。自由排版会错开各行，字面 \\n 指定换行。"),
+            ("缺字", "字体菜单会检查本句。日文缺字默认转成同字体的假名，原歌词保持不变。\n"
+             "中文歌词建议整句选择霞鹜文楷、思源宋体或 Noto Sans SC，关闭日文缺字转假名。"),
+            ("手写", "日记、夏日、情绪只替换笔迹和字体。自然运笔按笔程调速，干笔在小字时自动弱化。\n"
+             "浅色背景上可开启柔影或描边。勾选「循环本句」后播放，反复检查这一句。"),
+            ("一行一句", "[00:12.40] だから僕は音楽を辞めた @x=0.6 @y=0.4 @size=96\n"
+             "时间也可写 00:12.40 或 12.4 加空格。# 开头为注释，\\n 强制换行。\n"
+             "点歌词行，在右侧「本句」填位置和字号，留空继承全局。\n"
+             "横向从左到右，纵向从上到下，均填 0~1。竖排从右向左分列。"),
+            ("点拍与偏移", "选视频后，点左下「点拍」并开始点拍。空格打点，Backspace 退一句，Esc 结束。\n"
+             "提前量用来抵消反应时间。整体偏移对所有打点生效，填 0 复原。\n"
+             "两句之间按重叠秒数衔接，末句默认持续 2.8 秒。"),
+            ("样式与导出", "跨字连笔会挑选顺笔的相邻字。取消勾选可单独关闭字间牵丝。\n"
+             "预设框输入名称后点「存为预设」，下拉选择即可套用。\n"
+             "默认输出 ProRes 4444 透明层。可选 PNG 序列，成片选项会把字幕烧进视频。")]:
+            ttk.Label(win,text=title,style="Brand.TLabel").pack(anchor="w",padx=22,pady=(14,5))
+            ttk.Label(win,text=body,justify="left",wraplength=580).pack(anchor="w",padx=22)
+        ttk.Button(win,text="关闭",command=win.destroy).pack(anchor="e",padx=22,pady=14)
+        return win

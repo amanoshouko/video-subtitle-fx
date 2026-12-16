@@ -1,0 +1,91 @@
+"""风格库。模板和用户预设使用相同字段，缩略图与导出共用一次参数转换。"""
+import math
+import os
+
+DEFAULTS = dict(arrangement="横排", angle="-12", leading="123", motion="书写",
+                out_motion="淡出", keyword="", collection="", multiline=False)
+LAYOUTS = ("横排","竖排","斜排","自由")
+MOTIONS = ("静态","淡入","逐字","书写","滑入","弹入","光尘")
+EXITS = ("淡出","墨散","切出")
+TEXTURES = ("清墨","干笔","柔光","颗粒")
+# 标题、示例文案、说明、背景两端颜色、字体文件、覆盖参数
+CARDS = {
+    "手写": ("あの夏へ","行书  /  自然运笔","#283b46","#15222c","ShokakiSarari.ttf",
+             dict(style="D",motion="书写",enter_dur="1.8",spacing="1.5",slant="12",opacity="94")),
+    "电影": ("光の行方","宋体  /  柔影淡入","#503b35","#16151a",None,
+             dict(thickness="细",spacing="21",edge="柔影",enter_dur="0.85",exit_dur="0.55",ink=[255,240,215])),
+    "极简": ("夏の余白","细字  /  竖排逐字","#405e65","#1a3037","NotoSansSC-VF.ttf",
+             dict(vertical=True,thickness="很细",motion="逐字",spacing="13",enter_dur="1.15")),
+    "设计排版": ("呼吸\nの跡","错落层次  /  滑入","#49334b","#25192e",None,
+              dict(arrangement="自由",motion="滑入",thickness="粗",spacing="8",leading="130",
+                   accent=[255,185,95],enter_dur="0.65")),
+    "动态文字": ("鳴り響け","斜排  /  逐字弹入","#543043","#201e31","WDXLLubrifontSC-Regular.ttf",
+             dict(arrangement="斜排",angle="-13",motion="弹入",thickness="正常",slant="12",spacing="6",
+                  ink=[255,217,112],enter_dur="0.75",exit_dur="0.15")),
+    "氛围": ("星の海","光尘聚字  /  墨散","#233660","#101530","LXGWWenKai-Regular.ttf",
+             dict(motion="光尘",texture="柔光",out_motion="墨散",spacing="15",ink=[192,231,255],
+                  enter_dur="1.35",exit_dur="0.85")),
+    "常规字幕": ("明日の話","清晰描边  /  静态","#43514b","#212825","NotoSansSC-VF.ttf",
+              dict(motion="静态",thickness="正常",edge="描边",spacing="2",out_motion="切出")),
+}
+
+
+def patch(name,api):
+    *_,font,changes = CARDS[name]
+    label = next((s for s,path in api.FONT_CHOICES if path==font),api.FONT_NICK.get(font,font))
+    params = dict(DEFAULTS)
+    params.update(collection=name,style="M",font_label=label,vertical=False,hand_style="自然",
+                  write_on=True,natural=True,cross_join=True,texture="清墨",edge="无",
+                  shade="#0e121d",motion="淡入",enter_dur="0.5",exit_dur="0.35",
+                  thickness="正常",slant="0",spacing="3",opacity="100",ink=[255,255,255],
+                  accent=[255,188,115],multiline=True)
+    params.update(changes)
+    # 保留用户指定的强调词；示例文案不会写入工程。
+    params.pop("keyword")
+    return params
+
+
+def font_path(label,api):
+    for name,fn in api.FONT_CHOICES:
+        if label==name:
+            path=os.path.join(api.FONT_DIR,fn or "NotoSerifSC-VF.ttf")
+            return path if os.path.isfile(path) else None
+
+
+def render_params(state,api):
+    def number(key,default,low,high):
+        try:
+            v = float(state[key])
+            if math.isfinite(v):
+                return min(high,max(low,v))
+        except (ValueError,TypeError):
+            pass
+        return default
+    style=state["style"]
+    texture=state["texture"]
+    params=dict(size=int(number("size",96 if style=="D" else 132,8,400)),
+                x=number("pos_x",.5,0,1), y=number("pos_y",.83,0,1),
+                vertical=state["vertical"],accent=tuple(state["accent"]),color=tuple(state["ink"]),
+                rule=state["rule"],natural=state["natural"],glow=texture=="柔光",
+                dry=texture=="干笔",grain=texture=="颗粒",
+                gap=number("spacing",1.5,0,35)/100,shear=number("slant",12,-30,30)/100,
+                opacity=number("opacity",94,0,100)/100,
+                edge={"柔影":"shadow","描边":"outline"}.get(state["edge"],"none"),
+                shade=tuple(bytes.fromhex(state["shade"][1:])),
+                write_on=state["write_on"],cross_join=state["cross_join"],
+                write_dur=number("write_dur",.38,.05,3600),
+                enter_dur=number("enter_dur",0,0,3600),exit_dur=number("exit_dur",.35,0,3600),
+                layout=state["arrangement"],angle=number("angle",-12,-45,45),
+                leading=number("leading",123,100,220)/100,keyword=state["keyword"],
+                out_motion=state["out_motion"],multiline=state["multiline"])
+    # 不给旧 B 斜排塞入组合排版的默认倾角。
+    if style in ("A","B","C"):
+        params.pop("angle")
+    if style=="M" or (style=="D" and state["motion"]!="书写"):
+        params["motion"]=state["motion"]
+    params.update(api.THICKNESS.get(state["thickness"],api.THICKNESS["正常"]))
+    params.update(api.HAND_STYLES.get(state["hand_style"],api.HAND_STYLES["自然"]))
+    path=font_path(state["font_label"],api)
+    if path:
+        params["font"]=path
+    return params

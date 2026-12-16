@@ -1,0 +1,135 @@
+"""本地风格库。卡片只渲染临时参数，选中时才写入撤销历史。"""
+import time
+import tkinter as tk
+
+import numpy as np
+from PIL import Image, ImageTk
+import style_bank
+from theme import Palette as P
+
+
+def sample(app,name):
+    family = "手写" if name in app.api.PENS else name
+    patch = style_bank.patch(family,app.api)
+    if name in app.api.PENS:
+        patch.update(app.api.PENS[name])
+    state = app.style_state()
+    state.update(patch)
+    state.update(pos_x="0.5",pos_y="0.5",size="74" if family!="极简" else "49",
+                 keyword="呼吸" if family=="设计排版" else "")
+    params = style_bank.render_params(state,app.api)
+    text = style_bank.CARDS[family][0]
+    seg = dict(text=text,style=state["style"],params=params,t0=0.,
+               dur=params["enter_dur"]+1.05+params["exit_dur"])
+    return seg
+
+
+class Gallery(tk.Toplevel):
+    def __init__(self,app):
+        super().__init__(app)
+        self.withdraw()
+        self.app=app
+        self.title("字幕工具   ·   风格库")
+        self.transient(app)
+        self.configure(bg=P.BG)
+        self.resizable(False,False)
+        self.bind("<Escape>",lambda e:self.destroy())
+        self.protocol("WM_DELETE_WINDOW",self.destroy)
+        self.job=None
+        self.active=None
+        self.cards={}
+        self.tw=min(268,max(180,(app.winfo_screenwidth()-90)//3))
+        self.th=min(126,max(72,(app.winfo_screenheight()-348)//3))
+        top=tk.Frame(self,bg=P.BG)
+        top.pack(fill="x",padx=21,pady=(16,12))
+        tk.Label(top,text="风格库",font=("Microsoft YaHei UI",-21,"bold"),bg=P.BG,fg=P.FG).pack(side="left")
+        tk.Label(top,text="悬停预览动画   ·   单击套用   ·   Ctrl+Z 撤销",font=("Microsoft YaHei UI",-13),
+                 bg=P.BG,fg=P.FG_DIM).pack(side="right")
+        grid=tk.Frame(self,bg=P.BG)
+        grid.pack(padx=16)
+        for i,name in enumerate([*app.api.PENS,*list(style_bank.CARDS)[1:]]):
+            self.make_card(grid,i,name)
+        tk.Label(self,text="保留当前歌词、打点、位置和字号。带独立样式标记的句子仍优先使用行尾设置。",
+                 wraplength=3*self.tw,anchor="w",font=("Microsoft YaHei UI",-13),fg=P.FG_DIM,
+                 bg=P.BG).pack(padx=21,pady=(10,16),fill="x")
+        self.update_idletasks()
+        x=app.winfo_rootx()+(app.winfo_width()-self.winfo_reqwidth())//2
+        y=app.winfo_rooty()+(app.winfo_height()-self.winfo_reqheight())//2
+        self.geometry(f"+{x}+{y}")
+        self.deiconify()
+
+    def make_card(self,parent,index,name):
+        api=self.app.api
+        family="手写" if name in api.PENS else name
+        _,desc,light,dark,*_=style_bank.CARDS[family]
+        if family=="手写":
+            light,dark,desc={
+                "日记":("#4b4142","#26212b","含蓄  /  细笔"),
+                "夏日":("#304d5f","#162530","自然  /  连笔"),
+                "情绪":("#4c3740","#231c26","张扬  /  干笔"),
+            }[name]
+        # 渐变仅衬托图库里的透明小样，不进入字幕层。
+        y,x=np.mgrid[-1:1:complex(0,self.th),-1:1:complex(0,self.tw)]
+        shade=np.exp(-((x+.54)**2*.74+(y+.75)**2*.42))[:,:,None]
+        rgb=lambda h:np.array(list(bytes.fromhex(h[1:])),float)
+        bg=Image.fromarray((rgb(light)*shade+rgb(dark)*(1-shade)).astype(np.uint8))
+        seg=sample(self.app,name)
+        ctx=api.R.Ctx(self.tw*3,self.th*3,25,api.R.resolve_font(seg["params"].get("font")))
+        def frame(t):
+            overlay=Image.new("RGBA",(ctx.w,ctx.h))
+            api.R.draw_segment(overlay,t,seg,ctx)
+            im=bg.copy()
+            ink=overlay.resize(im.size,Image.LANCZOS)
+            im.paste(ink,(0,0),ink)
+            return ImageTk.PhotoImage(im,master=self)
+        at=seg["params"]["enter_dur"]+.18
+        if family=="氛围":
+            at=seg["params"]["enter_dur"]*.66
+        card=tk.Frame(parent,bg=P.CARD_HI,highlightthickness=1,highlightbackground=P.BORDER,cursor="hand2")
+        card.grid(row=index//3,column=index%3,padx=5,pady=5)
+        canvas=tk.Canvas(card,width=self.tw,height=self.th+39,bg=P.CARD_HI,highlightthickness=0,
+                         takefocus=True,bd=0,cursor="hand2")
+        canvas.pack()
+        canvas.still=frame(at)
+        canvas.create_image(0,0,anchor="nw",image=canvas.still,tags="sample")
+        canvas.create_text(11,self.th+19,anchor="w",text=name,font=("Microsoft YaHei UI",-14,"bold"),fill=P.FG)
+        canvas.create_text(self.tw-10,self.th+19,anchor="e",text=desc,font=("Microsoft YaHei UI",-12),fill=P.FG_DIM)
+        canvas.bind("<Enter>",lambda e:self.play(name))
+        canvas.bind("<Leave>",lambda e:self.stop())
+        canvas.bind("<Button-1>",lambda e:self.choose(name))
+        canvas.bind("<Return>",lambda e:self.choose(name))
+        canvas.bind("<FocusIn>",lambda e:self.play(name))
+        canvas.bind("<FocusOut>",lambda e:self.stop())
+        self.cards[name]=(canvas,frame,seg)
+
+    def play(self,name):
+        self.stop()
+        self.active=name
+        canvas,frame,seg=self.cards[name]
+        canvas.master.configure(highlightbackground=P.ACCENT)
+        start=time.monotonic()
+        def tick():
+            t=(time.monotonic()-start)%(seg["dur"]+.18)
+            canvas.current=frame(min(t,seg["dur"]))
+            canvas.itemconfigure("sample",image=canvas.current)
+            self.job=self.after(55,tick)
+        tick()
+
+    def stop(self):
+        if self.job is not None:
+            self.after_cancel(self.job)
+            self.job=None
+        if self.active is not None:
+            c=self.cards[self.active][0]
+            c.itemconfigure("sample",image=c.still)
+            c.master.configure(highlightbackground=P.BORDER)
+            self.active=None
+
+    def choose(self,name):
+        self.app.apply_collection(name)
+        self.destroy()
+
+    def destroy(self):
+        self.stop()
+        self.app.gallery=None
+        super().destroy()
