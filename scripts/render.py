@@ -60,6 +60,21 @@ class Ctx:
         self.font_path = font_path
         self.margin = int(min(w, h) * margin_ratio)
         self._fonts = {}
+        # A sentence is laid out repeatedly while its animation is rendered.
+        # Keep these short-lived caches on the render context so they never
+        # retain data between projects or font changes.
+        self._layout_cache = {}
+        self._text_layer_cache = {}
+        self._static_layers = {}
+        self._static_layer_bytes = 0
+        self._static_layer_limit = 64 * 1024 * 1024
+
+    @staticmethod
+    def _cache_put(cache, key, value, limit):
+        cache[key] = value
+        if len(cache) > limit:
+            cache.pop(next(iter(cache)))
+        return value
 
     def font(self, size, weight=None, path=None):
         """带缓存的字体对象。
@@ -107,6 +122,11 @@ class Ctx:
         字号递减按比例来。原来是每次减 4，用户把字号填成 9999 时要迭代两千多次，
         实测光这一项就要 2.8 秒；改成每次乘 0.92，同样的搜索只要二十几次。
         """
+        key = (text, int(size), weight, float(max_width_ratio), float(line_gap))
+        hit = self._layout_cache.get(key)
+        if hit is not None:
+            return hit
+
         max_w = self.w * max_width_ratio
         chosen = None
         s = max(1, int(size))
@@ -124,7 +144,9 @@ class Ctx:
             chosen = (f, self._wrap(text, f, max_w), minimum)
         f, lines, s = chosen
         lines = self._balance(lines)
-        return f, lines, int(s * line_gap)
+        return self._cache_put(
+            self._layout_cache, key, (f, lines, int(s * line_gap)), 256
+        )
 
     BREAK_AFTER = "はがをにでともへの、。！？!? 　"
 
@@ -177,6 +199,12 @@ class Ctx:
 
     def text_layer(self, lines, font, line_h, color=(255, 255, 255, 255), align="center"):
         """把多行文字画成紧贴墨迹的 RGBA 图层。"""
+        # Keep the font object in the key.  Using id(font) could theoretically
+        # collide after the bounded font cache evicts an object.
+        key = (font, tuple(lines), int(line_h), tuple(color), align)
+        hit = self._text_layer_cache.get(key)
+        if hit is not None:
+            return hit
         pad = 24
         widths = [self._line_w(font, ln) for ln in lines]
         w = max(widths) + pad * 2
@@ -189,7 +217,9 @@ class Ctx:
             x = pad + (w - pad * 2 - lw) / 2 - b[0] if align == "center" else pad - b[0]
             y = pad + i * line_h - b[1]
             d.text((x, y), ln, font=font, fill=color)
-        return _static_weight(img, font, color)
+        return self._cache_put(
+            self._text_layer_cache, key, _static_weight(img, font, color), 512
+        )
 
 
 def _static_weight(img, font, color):
@@ -1027,6 +1057,42 @@ def draw_segment(canvas, t, seg, ctx):
         if k < 1.0:
             tmp.putalpha(tmp.getchannel("A").point(lambda v: int(v * k)))
         canvas.alpha_composite(tmp)
+        return
+    # Once the entrance animation has finished, A/B/C produce the same layer
+    # for every remaining frame.  Keep that completed layer for the duration
+    # of this render context.  This is especially helpful for long holds and
+    # avoids repeating font measurement and particle setup on every frame.
+    static_at = None
+    if seg["style"] == "A":
+        static_at = float(P.get("in", .55) or 0)
+    elif seg["style"] == "B":
+        flat_len = len(str(seg.get("text") or "").replace("\n", ""))
+        if P.get("vertical"):
+            static_at = max(0., (flat_len - 1) * float(P.get("stagger", .16) or 0) + .42)
+        elif flat_len > 7:
+            static_at = float(P.get("in", .55) or 0)
+        else:
+            static_at = max(0., (flat_len - 1) * float(P.get("stagger", .16) or 0) + .42)
+    elif seg["style"] == "C":
+        static_at = (float(P.get("in", .95) or 0)
+                     + float(P.get("hold", .72) or 0)
+                     + float(P.get("crisp", .38) or 0))
+    if static_at is not None and t - seg["t0"] >= static_at:
+        key = id(seg)
+        layer = ctx._static_layers.get(key)
+        if layer is None:
+            layer = Image.new("RGBA", (canvas.width, canvas.height), (0, 0, 0, 0))
+            STYLES[seg["style"]](layer, t, seg["t0"], seg["dur"], seg["text"], P, ctx)
+            layer_bytes = layer.width * layer.height * 4
+            if layer_bytes <= ctx._static_layer_limit:
+                while (ctx._static_layers and
+                       ctx._static_layer_bytes + layer_bytes > ctx._static_layer_limit):
+                    old_key = next(iter(ctx._static_layers))
+                    old = ctx._static_layers.pop(old_key)
+                    ctx._static_layer_bytes -= old.width * old.height * 4
+                ctx._static_layers[key] = layer
+                ctx._static_layer_bytes += layer_bytes
+        canvas.alpha_composite(layer)
         return
     STYLES[seg["style"]](canvas, t, seg["t0"], seg["dur"],
                          seg["text"], P, ctx)

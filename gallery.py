@@ -64,7 +64,7 @@ class Gallery(tk.Toplevel):
         _,desc,light,dark,*_=style_bank.CARDS[family]
         if family=="手写":
             light,dark,desc={
-                "日记":("#4b4142","#26212b","含蓄  /  细笔"),
+                "日记":("#4b4142","#26212b","月光  /  细长细笔"),
                 "夏日":("#304d5f","#162530","自然  /  连笔"),
                 "情绪":("#4c3740","#231c26","张扬  /  干笔"),
             }[name]
