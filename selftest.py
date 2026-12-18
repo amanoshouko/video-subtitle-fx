@@ -19,6 +19,14 @@ import tempfile
 import time
 import traceback
 
+# Windows 传统控制台常使用 GBK，失败清单包含 Unicode 符号时不能让
+# 汇总打印本身再次崩溃。尽量切换为 UTF-8，旧版运行时则保持原行为。
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        pass
+
 
 import numpy as np
 from PIL import Image

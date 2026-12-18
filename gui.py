@@ -680,6 +680,9 @@ class DarkText(ttk.Frame):
 # 手写风格的"野性"档位：控制每字大小差和倾斜幅度
 HAND_STYLES = {
     "含蓄": {"scale_range": (0.94, 1.06), "rot_range": (-3.0, 3.0)},
+    # 参考 2022《月光》live 的细长手写感。变化比“含蓄”稍明显，
+    # 但仍保持整行连贯，避免每个字各自乱跳。
+    "月光": {"scale_range": (0.91, 1.09), "rot_range": (-4.2, 4.2)},
     "自然": {"scale_range": (0.88, 1.12), "rot_range": (-6.5, 6.5)},
     "张扬": {"scale_range": (0.80, 1.20), "rot_range": (-9.0, 9.0)},
 }
@@ -748,7 +751,8 @@ HAND_FONT = next((label for label,fn in FONT_CHOICES if fn=="ShokakiSarari.ttf")
 
 # 笔迹预设只改书写特征，保留字号、位置、墨色和时间。
 PENS = {
-    "日记": dict(thickness="细",hand_style="含蓄",texture="清墨",spacing="4",slant="5",cross_join=False),
+    # 细、舒展、轻微倾斜，作为《月光》live 方向的最高质量默认档。
+    "日记": dict(thickness="细",hand_style="月光",texture="清墨",spacing="6.5",slant="7",cross_join=False),
     "夏日": dict(thickness="正常",hand_style="自然",texture="清墨",spacing="1.5",slant="12",cross_join=True),
     "情绪": dict(thickness="粗",hand_style="张扬",texture="干笔",spacing="0",slant="19",cross_join=True),
 }

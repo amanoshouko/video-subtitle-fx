@@ -19,7 +19,7 @@ CARDS = {
     "设计排版": ("呼吸\nの跡","错落层次  /  滑入","#49334b","#25192e",None,
               dict(arrangement="自由",motion="滑入",thickness="粗",spacing="8",leading="130",
                    accent=[255,185,95],enter_dur="0.65")),
-    "动态文字": ("鳴り響け","斜排  /  逐字弹入","#543043","#201e31","WDXLLubrifontSC-Regular.ttf",
+    "动态文字": ("鳴り響け","斜排  /  逐字弹入","#543043","#201e31","NotoSansSC-VF.ttf",
              dict(arrangement="斜排",angle="-13",motion="弹入",thickness="正常",slant="12",spacing="6",
                   ink=[255,217,112],enter_dur="0.75",exit_dur="0.15")),
     "氛围": ("星の海","光尘聚字  /  墨散","#233660","#101530","LXGWWenKai-Regular.ttf",
