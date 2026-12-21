@@ -115,7 +115,7 @@ assets/
   moonlight.npz   月光 Live 字形数据
   fonts/          字体（不进仓库）
 SKILL.md          完整技术文档（44KB，参数 / 坑 / 实测数据）
-HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
+AGENTS.md         多 Agent 协作规范（铁律 / 代码地图 / 约定 / 已知坑）
 ```
 
 ## 字体
@@ -130,7 +130,7 @@ HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
 ## 文档
 
 - `SKILL.md` —— 完整技术文档（风格、参数、字体覆盖率、踩过的坑）
-- `HANDOVER_给Codex.md` —— 给接手开发者的交接文档
+- `AGENTS.md` —— 多 Agent 协作规范（接手改代码前先读：铁律 / 约定 / 代码地图 / 已知坑）
 - `使用说明.txt` —— 给最终用户的操作说明
 
 ## 许可
