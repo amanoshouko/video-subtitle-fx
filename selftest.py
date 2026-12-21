@@ -59,6 +59,10 @@ def verify_widgets(app):
     print("\n[1/6] 界面控件是否真的建出来了")
     # 关键：不能 withdraw。隐藏的窗口不做布局，所有控件尺寸都是 1px，
     # 会让检查误报“控件没建出来”。挪到屏幕外显示。
+    # GitHub Actions runner 屏幕只有 1024×768，Tk 默认把窗口最大尺寸限制在
+    # 屏幕以内，窗口会被压成 1060×768（右侧数值框不映射、日志区只剩 1px）。
+    # 显式放开 maxsize，保证 1240×980 在小屏 CI 上也成立。
+    app.maxsize(max(1240, app.winfo_screenwidth()), max(980, app.winfo_screenheight()))
     app.geometry("1240x980+-4000+-4000")
     app.deiconify()
     app.update()
