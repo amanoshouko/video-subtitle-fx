@@ -146,6 +146,16 @@ Backspace 退一句、Esc 结束，时间直接写回文本框。
 - **已知限制**：mci 控制不了音量（靠系统音量）；只支持 Windows
 - 注：解析器故意要求「纯秒数写法」后必须有空格，否则 `12時の鐘` 这类歌词会被当成 12 秒
 
+## 2026-12-21 偏移预览、许可与自动验收
+
+`scripts/build.py` 的 `--offset` 以前只改字幕层起点，MP4 预览还是从素材第 0 秒叠，正偏移时预览和字幕对不上。现在正偏移先用 `-ss <offset>` 裁素材再叠层（音频跟着重编码为 aac，不带 seek 前的包），负偏移仍走 `-itsoffset`；透明层不变，仍从第 1 帧开始。`selftest.py` 加「CLI 偏移预览」两项：素材 2 秒处变蓝，检查预览 0.5 秒帧背景已变蓝且字幕在上层。
+
+- 许可：代码 MIT（`LICENSE`）；`assets/kanjivg.json.gz` 来自 KanjiVG（Ulrich Apel），CC BY-SA 3.0，见 `assets/KanjiVG-LICENSE.md`；字体各自授权（多数 OFL）。
+- `assets/fonts.zip` 不再进 git 历史，改为 v0.1.0 Release 附件（`cloud_setup.sh` 改 curl 下载）；Release 里另有 `LICENSES.zip`。
+- `.github/workflows/selftest.yml`：push / PR / 手动触发，windows-2025 runner，Python 3.11 + choco ffmpeg + 下载 Release 的 fonts.zip → `python selftest.py`。
+- runner 屏幕只有 1024×768，Tk 默认把窗口最大尺寸限制在屏幕内 → 自检的 1240×980 窗口被压成 1060×768，「数值输入框可见」「日志区」会挂。`verify_widgets` 先 `app.maxsize(max(1240, 屏宽), max(980, 屏高))` 再 `geometry(...)`，本地用 `maxsize(1024,768)` 模拟也过。
+- README 两张截图（组合工作台 / 风格库实机）在 2026-12-21 按当前 12 卡片重截。
+
 ## 2026-12-16 风格库和字体
 
 按 Ctrl+G 打开风格库，悬停看动画，单击套用。9 张卡片对应 7 类风格。切换保留原歌词、打点、位置、字号、强调词和日文缺字设置，Ctrl+Z 可整组撤销。可再组合字体、排版、动效和质感，存入用户预设。旧工程的行尾 @A 到 @D 继续优先。
@@ -216,7 +226,7 @@ GUI 新工程默认开启「日文缺字转假名」。字体菜单按当前句�
 python selftest.py        # 或双击「验收检查.bat」
 ```
 
-**219 项检查，退出码 0 才算改完。** 这套东西是被自己坑出来的：
+**221 项检查，退出码 0 才算改完。** 这套东西是被自己坑出来的：
 
 | 事故 | 当时的自检为什么没抓到 |
 |---|---|
@@ -348,7 +358,7 @@ python scripts/check.py --dir frames --margin 60
 python scripts/build.py --png frames --video input.mp4 --offset 12.0 --out out --name 歌名 --fps 25
 ```
 
-`--offset` 要和 subs.json 的 `start` 一致，否则预览里字幕位置全错。
+`--offset` 要和 subs.json 的 `start` 一致，否则预览里字幕位置全错。正偏移时预览从素材的该位置起剪（`-ss`，音频重编码为 aac），透明层仍从第 1 帧开始；负偏移仍用 `-itsoffset`。
 
 交付物：
 

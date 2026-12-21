@@ -1,6 +1,6 @@
 # 交接文档：视频字幕工具（给 Codex）
 
-> 更新于 2026-12-16。初稿写于 2026-12-13。作者是 Cherry Agent 里的 PC。
+> 更新于 2026-12-21。初稿写于 2026-12-13。作者是 Cherry Agent 里的 PC。
 > 目标读者：接手继续开发的 Codex。看完这份就能直接改，不用猜。
 
 ---
@@ -30,7 +30,7 @@ cd F:\字幕工具
 # 开界面（自己看效果用）
 .\python\python.exe gui.py
 
-# 改完代码必跑：219 项验收，约 20 秒
+# 改完代码必跑：221 项验收，约 20 秒
 .\python\python.exe selftest.py
 
 # 只测能不能建窗口（几秒）
@@ -57,7 +57,7 @@ F:\字幕工具\
 ├─ timeline.py    TimelineMixin，波形、时间轴、分割与改时
 ├─ editor.py                  工程、撤销重做、预设、本行编辑、字体缩略图、帮助
 ├─ theme.py    深色主题配色、ttk 样式
-├─ selftest.py    219 项验收，改完必跑
+├─ selftest.py    221 项验收，改完必跑
 ├─ scripts\
 │  ├─ render.py    A/B/C/D/M 核心渲染 + Ctx + 折行算法
 │  ├─ composition.py    换行、斜排、错落布局、动效、颗粒和光尘
@@ -68,6 +68,9 @@ F:\字幕工具\
 │  └─ trace.py    手写照片 → 透明 PNG
 ├─ assets\fonts\                 20 款中日文字体（含思源宋体）
 ├─ assets\kanjivg.json.gz        6697 个汉字的真实笔顺数据
+├─ assets\KanjiVG-LICENSE.md     KanjiVG 数据的 CC BY-SA 3.0 说明
+├─ LICENSE                      代码 MIT（字体各自授权）
+├─ .github\workflows\selftest.yml  GitHub Actions 自动跑 selftest
 ├─ python\                       内置 Python 3.11.5（不要动）
 ├─ ffmpeg.exe                    66 MB，带 libx264
 ├─ SKILL.md                      完整技术文档（**先读这个**）
@@ -87,6 +90,14 @@ F:\字幕工具\
 - `stroke.dry_ink` 取完整字形的局部切向和笔压计算细纹，固定随机种子，实际字形小于 52px 跳过。先算成字再按进度显示，避免闪纹。更换材质时要区分 `_D_DONE` 缓存。柔影与描边在 `draw_segment` 合成后统一淡出。
 - `loop_bounds` 与 `_preview_tick` 实现本句循环。播放中保留本行，不能被时间轴自动切走。预览状态不写入工程。
 - 自检新增默认值、三款出帧差异、撤销、旧版兼容、墨量保护、干笔稳定、自然运笔时序、边缘透明、保存重开和真实静音循环。Windows 沙箱系统临时目录可能拒绝 os.replace，工程测试使用工具目录下的临时子目录。
+
+### 2026-12-21 偏移预览、许可与自动验收
+
+- `scripts/build.py` 的 `--offset` 现在同时作用于 MP4 预览：正偏移用 `-ss <offset>` 裁素材再叠层（音频改 `-c:a aac`，不带 seek 前的音频包），负偏移仍走 `-itsoffset`。透明层不变，仍从第 1 帧开始。`selftest.py` 新增「CLI 偏移预览」两项（素材 2 秒处变蓝，验证背景与字幕都在）。
+- 许可：代码 MIT（`LICENSE`）；`assets/kanjivg.json.gz` 来自 KanjiVG（Ulrich Apel），CC BY-SA 3.0，见 `assets/KanjiVG-LICENSE.md`；字体各自授权。`fonts.zip` 不再进 git 历史，改为 v0.1.0 Release 附件（`cloud_setup.sh` curl 下载），Release 另有 `LICENSES.zip`。
+- `.github/workflows/selftest.yml`：push / PR / 手动，windows-2025 runner，Python 3.11 + choco ffmpeg + 下载 Release fonts.zip → `python selftest.py`。
+- runner 屏幕只有 1024×768，Tk 默认把窗口最大尺寸卡在屏幕内，自检 1240×980 的窗口被压成 1060×768（`数值输入框可见`、`日志区` 挂）。`verify_widgets` 先 `app.maxsize(max(1240, 屏宽), max(980, 屏高))` 再 `geometry(...)`；本地用 `maxsize(1024,768)` 复现并验证。
+- README 两张截图（界面设计/组合工作台.png、界面设计/风格库实机.png）按当前 12 卡片重截。
 
 ### 工作台维护要点（2026-12-15）
 
@@ -166,9 +177,9 @@ GUI 不走这条路（它直接 rawvideo 管道进 ffmpeg，不落 PNG）。
 .\python\python.exe selftest.py
 ```
 
-必须是 **219 项全绿**。用户明确说过「不要每次更新都搞出一堆 bug」——这 219 项就是防这个的，**不要跳过，也不要因为改测试让它变绿**。
+必须是 **221 项全绿**。用户明确说过「不要每次更新都搞出一堆 bug」——这 221 项就是防这个的，**不要跳过，也不要因为改测试让它变绿**。
 
-（v0.1.0 时 219 项。）新增测试包括逐笔和整字五档的实际墨量、笔锋与牵丝、40/92px 细线、竖排分列、工程重开、撤销重做、预设、字体菜单、PNG 连续性和 ProRes 解码后的 alpha。工程临时文件放在工具目录的临时子目录，以验证同目录替换。
+（v0.1.0 发布时 219 项，2026-12-21 加到 221 项。）新增测试包括逐笔和整字五档的实际墨量、笔锋与牵丝、40/92px 细线、竖排分列、工程重开、撤销重做、预设、字体菜单、PNG 连续性和 ProRes 解码后的 alpha。工程临时文件放在工具目录的临时子目录，以验证同目录替换。
 
 selftest 覆盖：界面控件存在性、参数链路、歌词解析、越界检测、出片管线、极端参数。
 
@@ -200,6 +211,12 @@ $env:PATH="C:\Windows\System32;C:\Windows"
 
 只测 `import` 不算数，要真的出一次 mov。
 
+### 4.5 推送后看 GitHub Actions
+
+`.github/workflows/selftest.yml` 在 push / PR 上自动跑同一套 selftest（windows-2025 runner）。
+CI 屏幕只有 1024×768，GUI 自检依赖 `verify_widgets` 里的 `app.maxsize(...)` 放开窗口上限；
+删了它 `数值输入框可见`、`日志区` 会再挂。本地改完还是以本地 221 项为准。
+
 ---
 
 ## 5. 已知坑（都是踩过的，别再踩）
@@ -216,6 +233,7 @@ $env:PATH="C:\Windows\System32;C:\Windows"
 | **DarkText 缺方法** | ttk 子类没转发 configure/cget 会崩 | `DarkText` 已实现 `__getattr__` 转发 |
 | **pythonw 无控制台** | 子进程 tqdm 进度拿不到 | 子进程必须用 `python.exe -u`，不是 pythonw |
 | **heredoc 吞反斜杠** | 用 bash heredoc 写含 `\r\n` 的 Python 会被转义吃掉 | 写补丁脚本用文件方式，别用 heredoc |
+| **CI 小屏压窗** | GitHub runner 屏幕 1024×768，Tk 默认把窗口最大尺寸卡在屏内 → 自检 1240×980 被压成 1060×768，`数值输入框可见`/`日志区` 挂 | `verify_widgets` 先 `app.maxsize(max(1240,屏宽), max(980,屏高))` 再 `geometry` |
 
 ---
 
@@ -333,4 +351,4 @@ GUI 内用 `winmm` mci 播 wav（零依赖），提前量默认 0.15 秒。用�
 
 ## 11. 一句话总结
 
-**改 gui.py 大胆改，改 render.py 小心接口，改完必须跑 selftest 到 219 项全绿。交付永远是透明层。**
+**改 gui.py 大胆改，改 render.py 小心接口，改完必须跑 selftest 到 221 项全绿。交付永远是透明层。**
