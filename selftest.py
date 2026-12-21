@@ -434,6 +434,38 @@ def verify_render(app):
     return res
 
 
+def verify_cli_preview_offset():
+    ffmpeg = G.find_tool("ffmpeg")
+    with tempfile.TemporaryDirectory() as folder:
+        video = os.path.join(folder, "source.mp4")
+        # 素材从第 2 秒起变蓝，用背景颜色同时检查取片位置。
+        subprocess.run([
+            ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=160x90:r=25:d=4",
+            "-vf", "drawbox=c=blue:t=fill:enable='gte(t,2)'", "-c:v", "libx264", video,
+        ], check=True)
+        overlay = Image.new("RGBA", (160, 90))
+        overlay.paste((255, 255, 0, 255), (40, 25, 120, 65))
+        for index in range(1, 26):
+            overlay.save(os.path.join(folder, f"sub_{index:04d}.png"))
+
+        subprocess.run([
+            sys.executable, os.path.join(G.SKILL, "scripts", "build.py"),
+            "--png", folder, "--video", video, "--offset", "2", "--out", folder,
+        ], check=True, capture_output=True)
+        preview = os.path.join(folder, "subs_preview.mp4")
+        frame = subprocess.check_output([
+            ffmpeg, "-v", "error", "-ss", "0.5", "-i", preview, "-frames:v", "1",
+            "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+        ])
+        if check("CLI 偏移预览在片段内有画面", len(frame) == 160 * 90 * 3):
+            image = Image.frombytes("RGB", (160, 90), frame)
+            bg = image.getpixel((10, 10))
+            subtitle = image.getpixel((80, 45))
+            check("CLI 偏移预览使用对应时间的背景且保留字幕",
+                  bg[2] > 180 and subtitle[0] > 180 and subtitle[1] > 180,
+                  f"背景 {bg} / 字幕 {subtitle}")
+
+
 # ---------------------------------------------------------------- 6. 边界
 def verify_edges(app):
     print("\n[6/6] 边界情况")
@@ -1368,6 +1400,7 @@ def main():
               ("歌词解析", verify_parse),
               ("越界检测", verify_overrun),
               ("出片管线", lambda: verify_render(app)),
+              ("CLI 偏移预览", verify_cli_preview_offset),
               ("边界情况", lambda: verify_edges(app)),
               ("手写笔迹", lambda: verify_brush(app)),
               ("跨字连笔", lambda: verify_cross_join(app)),

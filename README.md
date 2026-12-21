@@ -67,6 +67,8 @@ python scripts/render.py --config subs.json --out frames
 python scripts/build.py --png frames --video input.mp4 --out out --name mysong
 ```
 
+渲染片段的 `start` 大于 0 时，给第二条命令传入 `--offset`（与 `start` 相同）。MP4 预览会从素材的该位置起剪，透明层从渲染片段的第 1 帧开始。
+
 `subs.json` 示例（CLI 用；GUI 用的是另一套更宽松的歌词文本）：
 
 ```json
@@ -83,7 +85,7 @@ python scripts/build.py --png frames --video input.mp4 --out out --name mysong
 ## 自检
 
 ```bash
-python selftest.py          # 验收（当前 219 项），改完代码必跑
+python selftest.py          # 验收（Windows 当前 221 项），改完代码必跑
 python gui.py --smoke       # 只测能不能建窗口
 python gui.py --selftest    # 跑一遍完整出片管线
 ```
@@ -133,5 +135,6 @@ HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
 
 ## 许可
 
-代码以 [MIT License](LICENSE) 发布。`assets/fonts/` 中的字体各自遵循其附带授权（多数为 SIL OFL），
-请一并保留 `*-OFL.txt` 授权文本。
+项目代码以 [MIT License](LICENSE) 发布。`assets/kanjivg.json.gz` 是 KanjiVG 的笔顺数据，
+遵循 CC BY-SA 3.0，详见[数据出处与许可](assets/KanjiVG-LICENSE.md)。
+`assets/fonts/` 中的字体各自遵循其附带授权（多数为 SIL OFL），分发时请一并保留授权文本。
