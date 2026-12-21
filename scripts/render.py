@@ -25,6 +25,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stroke
 import composition
+import moonlight
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -710,6 +711,98 @@ def _type_mask(ctx, path, ch, px, weight, angle, shear, pc, dry, vertical):
     return mask
 
 
+def typing_times(dur,P):
+    """短句也要留出整句可读的停顿，打字和退格不重叠。"""
+    hold = min(dur*.85,max(0.,P.get("hold_time",.32)))
+    enter = max(0.,float(P.get("enter_dur",0)))
+    exit_time = max(0.,float(P.get("exit_dur",0)))
+    if enter+exit_time>dur-hold:
+        ratio=(dur-hold)/(enter+exit_time)
+        enter*=ratio
+        exit_time*=ratio
+    return enter,exit_time
+
+
+def solo_step(elapsed,dur,count,P):
+    """返回当前字序、字内时间和可用时长。打点相对句首，移动整句后仍对拍。"""
+    mode=P.get("cut_mode","整句均分")
+    if mode=="逐字打点" and P.get("beats"):
+        starts=[0.]
+        for point in P["beats"][:count-1]:
+            if not starts[-1]<point<dur:
+                break
+            starts.append(point)
+        # 点拍未结束或句尾被裁短时，只均分尚未打点的剩余部分。
+        remaining=count-len(starts)+1
+        base=starts[-1]
+        starts.extend(base+(dur-base)*i/remaining for i in range(1,remaining))
+        index=sum(start<=elapsed+1e-8 for start in starts[1:])
+        stop=starts[index+1] if index+1<count else dur
+        return index,max(0.,elapsed-starts[index]),stop-starts[index]
+    if mode=="固定间隔":
+        step=min(dur/count,max(.05,P.get("cut_interval",.25)))
+    else:
+        step=min(dur,float(P.get("enter_dur") or dur))/count
+    index=min(count-1,max(0,int(elapsed/step+1e-8)))
+    return index,max(0.,elapsed-index*step),step if index<count-1 else dur-index*step
+
+
+def _solo(canvas,elapsed,dur,text,P,ctx):
+    # 空格、换行只用于分词，不占单字时间。按原文索引保留强调色。
+    letters = [(i,ch) for i,ch in enumerate(text.replace("\n","")) if not ch.isspace()]
+    if not letters:
+        return
+    index,age,slot=solo_step(elapsed,dur,len(letters),P)
+    i,ch = letters[index]
+    path = P.get("font") or ctx.font_path
+    color = _ink(P)
+    if i in composition.highlight(text,P.get("keyword","")):
+        color = tuple(P.get("accent",(255,188,115)))+(255,)
+    # 大字按短边百分比定字号。裁掉字体侧边距，让不同字面的中心保持在屏幕中心。
+    side = min(ctx.w,ctx.h)
+    px = max(1,round(side*min(.90,P.get("size",72)/100)))
+    weight,shear = P.get("weight",420),P.get("shear",0.)
+    strength=P.get("glow_strength",.48) if P.get("glow") else 0.
+    spread=P.get("glow_range",.4)
+    key = (path,ch,px,weight,shear,color,strength,spread,P.get("dry"),P.get("opacity"))
+    if getattr(ctx,"_solo_key",None)!=key:
+        mask = _type_mask(ctx,path,ch,px,weight,0,shear,1.,P.get("dry"),False)
+        box = mask.getbbox()
+        if not box:
+            return
+        mask = mask.crop(box)
+        if strength and spread:
+            radius = max(1,px*.03*spread)
+            pad = math.ceil(3*radius)
+            padded = Image.new("L",(mask.width+2*pad,mask.height+2*pad))
+            padded.paste(mask,(pad,pad))
+            halo = padded.filter(ImageFilter.GaussianBlur(radius)).point(lambda v:v*strength)
+            halo.paste(255,mask=padded)
+            mask = halo
+        mask.thumbnail((max(1,ctx.w-2*ctx.margin),max(1,ctx.h-2*ctx.margin)),Image.Resampling.LANCZOS)
+        layer = Image.new("RGBA",mask.size,color)
+        layer.putalpha(mask.point(lambda v:v*P.get("opacity",1.)))
+        ctx._solo_layer,ctx._solo_key = layer,key
+    layer=ctx._solo_layer
+    effect=P.get("cut_fx","硬切")
+    length=min(slot*.8,P.get("cut_duration",.12))
+    if effect!="硬切" and age<length:
+        progress=age/length
+        if effect=="淡入":
+            layer=ctx.fade(layer,round(255*ease_out(progress)))
+        elif effect=="冲击放大":
+            scale=1-.32*(1-progress)**3+.12*math.sin(math.pi*progress)
+            scale=min(scale,(ctx.w-2*ctx.margin)/layer.width,(ctx.h-2*ctx.margin)/layer.height)
+            layer=layer.resize(tuple(max(1,round(dim*scale)) for dim in layer.size),Image.Resampling.BICUBIC)
+        elif effect=="闪现":
+            # 只闪字面，透明背景不铺白帧。
+            flash=Image.new("RGBA",layer.size,"white")
+            flash.putalpha(layer.getchannel("A").filter(ImageFilter.GaussianBlur(max(1,px*.02)))
+                           .point(lambda v:min(255,v*2.4)))
+            layer=Image.blend(layer,flash,(1-progress)**3)
+    ctx.paste(canvas,layer,ctx.w*P.get("x",.5),ctx.h*P.get("y",.5))
+
+
 def style_M(canvas,t,t0,dur,text,P,ctx):
     """印刷字与手写字共享排版、笔程和逐字动画。"""
     opts = dict(P,_typeset=True)
@@ -718,6 +811,8 @@ def style_M(canvas,t,t0,dur,text,P,ctx):
     opts.setdefault("motion","淡入")
     opts.setdefault("shear",0.)
     opts.setdefault("arc",0.)
+    if opts["motion"]=="大字":
+        return _solo(canvas,t-t0,dur,text,opts,ctx)
     _composed_line(canvas,t,t0,dur,text,opts,ctx)
 
 
@@ -730,6 +825,8 @@ def style_D(canvas, t, t0, dur, text, P, ctx):
 
     共用 stroke.py 的笔压图。write_on 控制逐笔或整字淡入。
     """
+    if P.get("moonlight"):
+        return moonlight.draw(canvas, t-t0, dur, text, P, ctx, _pen_schedule, _ink(P))
     _composed_line(canvas,t,t0,dur,text,P,ctx)
 
 
@@ -897,7 +994,37 @@ def _composed_line(canvas,t,t0,dur,text,P,ctx):
         schedule = _pen_schedule(text,tuple(sorted(plan)),step,write_dur)
     dry = P.get("dry",False)
     main_ink = ink
+    typing = motion=="打字"
+    visible = n_ch
+    if typing or P.get("out_motion")=="退格":
+        elapsed = t-t0
+        enter,erase = typing_times(dur,P)
+        if typing and enter>0:
+            visible = int(clamp01(elapsed/enter)*n_ch+1e-8)
+        if P.get("out_motion")=="退格" and erase>0:
+            # 每次退格后保留一小段纯光标，短句不必空等整个退场时长。
+            step_out = erase/(n_ch+1)
+            visible = min(visible,max(0,int((dur-elapsed)/step_out+1e-8)))
+        if typing:
+            # 在键入和删除时常亮，停顿时闪烁。回退到上一行时跟随上一行末字。
+            held = elapsed-enter
+            deleting = P.get("out_motion")=="退格" and elapsed>=dur-erase
+            hz=P.get("blink_hz",1.09)
+            cursor_width=P.get("cursor_width",.10)
+            if cursor_width>0 and (held<0 or deleting or (held*hz)%1<.6):
+                j=max(0,visible-1)
+                _,px,_,cx,cy=placements[j]
+                direction=1 if visible else -1
+                if vertical:
+                    cy+=direction*px*.56
+                else:
+                    cx+=direction*(advances[j]*mult/2+max(0.,px*.10-chars[j]["gap"]*mult/2))
+                width,height=max(1,round(px*cursor_width)),max(2,round(px*.91))
+                cursor=Image.new("RGBA",(width,height),ink[:3]+(alpha_max,))
+                ctx.paste(canvas,cursor,cx,cy)
     for i, (ch,px,angle,cx,cy) in enumerate(placements):
+        if i>=visible:
+            break
         if ch.isspace():
             continue
         ink = tuple(P.get("accent",(245,186,113)))+(255,) if i in marked else main_ink
@@ -933,12 +1060,12 @@ def _composed_line(canvas,t,t0,dur,text,P,ctx):
                 _draw_hairline(canvas,ctx,plan[i],f,ink,a,weight,shift)
         else:
             pc = 1.
-            if motion and motion!="整字":
+            if motion and motion not in ("整字","打字"):
                 progress,dx,dy,scale = composition.motion(motion,t-t0,min(enter_dur,dur*.92),
                                                           i,n_ch,px,vertical)
                 a = round(alpha_max*progress)
                 cx,cy,px = cx+dx,cy+dy,max(1,round(px*scale))
-            else:
+            elif not typing:
                 p = clamp01((t - t0 - i * P.get("stagger", .038)) / P.get("char_in", .22))
                 a = int(alpha_max * ease_out(p))
             if i-1 in plan and (not motion or a==alpha_max):
@@ -946,7 +1073,7 @@ def _composed_line(canvas,t,t0,dur,text,P,ctx):
         if pc <= 0 or not a:
             continue
         path = font_path
-        key = (typeset, vertical, path, ch, px, angle, shear, weight, bold, join, ink, glow, dry, a)
+        key = (typeset, vertical, path, ch, px, angle, shear, weight, bold, join, ink, glow, dry, a,typing)
         packed = _D_DONE.get(key) if pc == 1 else None
         if packed is None:
             if typeset:
@@ -960,8 +1087,9 @@ def _composed_line(canvas,t,t0,dur,text,P,ctx):
             light = None
             if glow:
                 light = layer.copy()
-                light.putalpha(mask.filter(ImageFilter.GaussianBlur(3.2)))
-                light = ctx.fade(light, int(a * .26))
+                radius=min(5.,max(1.,px*.06)) if typing else 3.2
+                light.putalpha(mask.filter(ImageFilter.GaussianBlur(radius)))
+                light = ctx.fade(light, int(a * (.55 if typing else .26)))
             packed = (light, ctx.fade(layer, a))
             if pc == 1 and a == alpha_max:
                 if len(_D_DONE) >= 320:
@@ -1030,6 +1158,8 @@ def draw_segment(canvas, t, seg, ctx):
         return
     P = seg.get("params", {}) or {}
     tail = seg["t0"] + seg["dur"] - t
+    if tail<=1e-9 and P.get("motion") in ("打字","大字"):
+        return
     ex = float(P.get("exit_dur", 0) or 0)
     ex = min(ex, seg["dur"] * 0.5)
     custom = seg["style"] in ("D","M")
@@ -1037,7 +1167,7 @@ def draw_segment(canvas, t, seg, ctx):
     entering = min(float(P.get("enter_dur",0) or 0),seg["dur"]*.92)
     dust = custom and P.get("motion")=="光尘" and 0<=t-seg["t0"]<entering
     grain = custom and P.get("grain")
-    fading = ex > 0 and 0 <= tail < ex and not (custom and P.get("out_motion")=="切出")
+    fading = ex > 0 and 0 <= tail < ex and not (custom and P.get("out_motion") in ("切出","退格"))
     if fading or edge or dust or grain:
         k = max(0.0, min(1.0, tail / ex)) if fading else 1.
         if k <= 0.0:

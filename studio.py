@@ -53,6 +53,10 @@ def icons(app):
         def fill(*pts):
             d.polygon([int(v*4) for v in pts],fill=fg)
         if name=="logo":
+            logo=app._load_app_icon()
+            if logo is not None:
+                result[name]=logo
+                continue
             for x in (5,9,18,22):
                 line(x,3,x-4,21)
             for y in (5,12,19):
@@ -557,7 +561,7 @@ class StudioMixin(TimelineMixin):
             if sg["_line"]!=self._line or sum(s["t0"]<=self.playhead<s["t0"]+s["dur"] for s in self.segs)!=1:
                 self.status.set("请在只有本句的画面上拖动字幕")
                 return
-            p={**self.params(),**sg["params"]}
+            p=self.api.prepare_segment(sg,self.style.get(),self.params())["params"]
             self._drag=e.x,e.y,p["x"],p["y"],self._line
 
     def drag_move(self,e):
@@ -630,11 +634,12 @@ class StudioMixin(TimelineMixin):
         def update(*_):
             for name,card in self.pen_cards.items():
                 pen=self.api.PENS[name]
-                match=(self.style.get()=="D" and self.font_label.get()==self.api.HAND_FONT
+                match=(self.style.get()=="D" and self.collection.get()!="月光 Live"
+                       and self.font_label.get()==self.api.HAND_FONT
                        and self.write_on.get() and self.natural.get()
                        and all(getattr(self,key).get()==value for key,value in pen.items()))
                 card.configure(bg=SELECT if match else P.CARD_HI,fg=P.ACCENT if match else P.FG)
-        for key in (*next(iter(self.api.PENS.values())),"style","font_label","write_on","natural"):
+        for key in (*next(iter(self.api.PENS.values())),"style","collection","font_label","write_on","natural"):
             getattr(self,key).trace_add("write",update)
         update()
 
@@ -657,17 +662,30 @@ class StudioMixin(TimelineMixin):
         self.line_fields={}
         f=row(panels[1],16,14)
         label(f,"",textvariable=self.line_title,foreground=P.ACCENT)
+        f=row(panels[1],16,6)
+        label(f,"本句风格")
+        self.line_style=tk.StringVar(value="跟随全局")
+        ttk.Combobox(f,textvariable=self.line_style,state="readonly",width=10,
+                     values=("跟随全局",*style_bank.LIVE_CARDS,"A","B","C","D")).pack(side="right")
         for key,title in [("x","横向位置    0 – 1"),("y","纵向位置    0 – 1"),("size","字号    8 – 400 px")]:
             f=row(panels[1],16,6)
-            label(f,title)
+            caption=label(f,title)
+            if key=="size":
+                line_size_caption=caption
             v=self.line_fields[key]=tk.StringVar()
             entry=ttk.Entry(f,textvariable=v,width=10)
             entry.pack(side="right")
             entry.bind("<Return>",lambda e:self.apply_line())
+        def sync_line_size(*_):
+            section=self.line_style.get()
+            big=section=="副歌" or (section=="跟随全局" and self.motion.get()=="大字")
+            line_size_caption.configure(text="字号    8 – 90 %" if big else "字号    8 – 400 px")
+        self.line_style.trace_add("write",sync_line_size)
+        self.motion.trace_add("write",sync_line_size)
         f=row(panels[1],14,12)
         button(f,"应用到本句",self.apply_line,primary=True)
         button(f,"恢复全局",self.reset_line)
-        ttk.Label(panels[1],text="也可以暂停后，直接在预览里拖动字幕。",wraplength=250,
+        ttk.Label(panels[1],text="盗作 Live 副歌的字号按画面短边百分比计算。暂停后可在预览里拖动字幕。",wraplength=250,
                   style="Hint.TLabel").pack(anchor="w",padx=16)
         c=self.inspector=tk.Canvas(panels[0],bg=P.CARD,highlightthickness=0,width=1,height=1)
         sb=ttk.Scrollbar(panels[0],command=c.yview)
@@ -713,15 +731,88 @@ class StudioMixin(TimelineMixin):
         self.family_label=label(library,"",font=(FONT[0],-15,"bold"),foreground=P.ACCENT)
         self.library_btn=button(library,"风格库   Ctrl+G",self.show_gallery,"grid","right")
         self._pen_cards(sf)
+        live_panel=self.live_panel=ttk.Frame(sf)
+        selectors=row(live_panel,gap=3)
+        label(selectors,"全局风格",width=9)
+        self.live_buttons={}
+        for part,name in style_bank.LIVE_CARDS.items():
+            b=tk.Button(selectors,text=part,command=lambda n=name:self.apply_collection(n),
+                        font=(FONT[0],-14,"bold"),relief="flat",bd=0,pady=5,cursor="hand2",
+                        activebackground=P.ACCENT_D,activeforeground=P.FG)
+            b.pack(side="left",fill="x",expand=True,padx=2)
+            self.live_buttons[part]=b
+        verse=self.verse_panel=ttk.Frame(live_panel)
+        chorus=self.chorus_panel=ttk.Frame(live_panel)
+        def number_row(parent,caption,var,low,high,step):
+            f=field(caption,14,parent)
+            spin(f,var,low,high,step)
+            return f
+        def choice_row(parent,caption,var,choices):
+            f=field(caption,10,parent)
+            ttk.Combobox(f,textvariable=var,values=choices,width=8,state="readonly").pack(side="left",fill="x",expand=True)
+        number_row(verse,"打字时长   秒",self.enter_dur,0,60,.05)
+        number_row(verse,"整句最短停留   秒",self.hold_time,0,60,.05)
+        number_row(verse,"退格时长   秒",self.exit_dur,0,60,.05)
+        number_row(verse,"光标粗细   %",self.cursor_width,0,25,1)
+        number_row(verse,"闪烁频率   Hz",self.blink_hz,0,5,.1)
+        ttk.Label(verse,text="光标粗细为 0 时隐藏，频率为 0 时常亮。短句自动压缩打字和退格时长。",
+                  style="Hint.TLabel",wraplength=240).pack(anchor="w",pady=3)
+        choice_row(chorus,"切字模式",self.cut_mode,style_bank.CUT_MODES)
+        interval=self.interval_row=number_row(chorus,"切字间隔   秒",self.cut_interval,.05,2,.05)
+        beat=self.live_beat_row=ttk.Frame(chorus)
+        button(beat,"点拍本句",self.beat_current_chorus,"beat",primary=True)
+        label(beat,"  空格逐字打点",style="Hint.TLabel")
+        mode_note=tk.StringVar()
+        hint=ttk.Label(chorus,textvariable=mode_note,style="Hint.TLabel",wraplength=240)
+        hint.pack(fill="x",pady=3)
+        choice_row(chorus,"切换动效",self.cut_fx,style_bank.CUT_EFFECTS)
+        effect_time=self.effect_time_row=number_row(chorus,"动效时长   秒",self.cut_duration,0,.5,.01)
+        glow_power=number_row(chorus,"发光强度   %",self.glow_strength,0,100,1)
+        glow_radius=number_row(chorus,"发光范围   %",self.glow_range,0,100,1)
+        divider(live_panel,8)
+        def show_live(*_):
+            section=style_bank.LIVE_SECTIONS.get(self.collection.get()) if self.style.get()=="M" else None
+            if not section:
+                live_panel.pack_forget()
+                return
+            live_panel.pack(fill="x",after=library)
+            for part,panel in (("主歌",verse),("副歌",chorus)):
+                active=section==part
+                self.live_buttons[part].configure(bg=SELECT if active else P.CARD_HI,
+                                                   fg=P.ACCENT if active else P.FG_DIM)
+                if active:
+                    panel.pack(fill="x",after=selectors,pady=(3,0))
+                else:
+                    panel.pack_forget()
+            mode=self.cut_mode.get()
+            mode_note.set({"固定间隔":"短句自动加快，最后一个字保留到句尾。",
+                           "逐字打点":"按空格依次记录各字，退格撤回，Esc 结束。未打点部分均分剩余时间。"
+                           }.get(mode,"按句长均分，空格与换行不占拍。字号为画面短边的百分比。"))
+            for widget,show,before in ((interval,mode=="固定间隔",hint),(beat,mode=="逐字打点",hint),
+                                       (effect_time,self.cut_fx.get()!="硬切",glow_power)):
+                if show:
+                    widget.pack(fill="x",before=before,pady=5)
+                else:
+                    widget.pack_forget()
+            for f in (glow_power,glow_radius):
+                f.winfo_children()[-1].configure(state="normal" if self.texture.get()=="柔光" else "disabled")
+        for var in (self.style,self.collection,self.cut_mode,self.cut_fx,self.texture):
+            var.trace_add("write",show_live)
+        show_live()
         self.compat=ttk.Frame(sf)
         label(self.compat,"旧工程  ",style="Hint.TLabel")
         label(self.compat,"",textvariable=self.style_label)
         self.legacy_color=swatch(self.compat,"#c8102e",self.pick_color)
         switch(self.compat,"线  ",self.rule)
         anchor=library
+        font_caption=tk.StringVar(value="字体")
         def legacy(*_):
             code=self.style.get()
             title="手写" if code=="D" else self.collection.get() or "自定义"
+            live=code=="D" and self.collection.get()=="月光 Live"
+            if live:
+                title="月光 Live"
+            font_caption.set("补字字体" if live else "字体")
             self.family_label.configure(text=title if code in ("D","M") else "兼容模式")
             if code=="D":
                 self.pen_panel.pack(fill="x",after=library,pady=(0,5))
@@ -734,7 +825,9 @@ class StudioMixin(TimelineMixin):
         self.style.trace_add("write",legacy)
         self.collection.trace_add("write",legacy)
         legacy()
-        self.font_combo=cb=ttk.Combobox(field("字体"),values=[s for s,fn in self.api.FONT_CHOICES],
+        font_row=row(sf,gap=6)
+        label(font_row,"",textvariable=font_caption,width=6)
+        self.font_combo=cb=ttk.Combobox(font_row,values=[s for s,fn in self.api.FONT_CHOICES],
                         textvariable=self.font_label,width=9,state="readonly")
         cb.pack(fill="x",expand=True)
         for event in ("<Button-1>","<Down>","<space>","<Alt-Down>"):
@@ -742,12 +835,15 @@ class StudioMixin(TimelineMixin):
         cb.bind("<<ComboboxSelected>>",lambda e:self.refresh_preview())
         f=field("字号")
         spin(f,self.size,8,400,1)
-        label(f,"  px     颜色 ")
+        size_input=f.winfo_children()[-1]
+        size_unit=tk.StringVar(value="  px     颜色 ")
+        label(f,"",textvariable=size_unit)
         self.ink_btn=swatch(f,"#ffffff",self.pick_ink)
         self.weights=Segments(field("粗细"),self.thickness,self.api.THICKNESS)
         divider(sf,10)
         self.layout_choice=tk.StringVar(value="横排")
-        self.layout_picker=Segments(field("排版"),self.layout_choice,style_bank.LAYOUTS)
+        layout_row=field("排版")
+        self.layout_picker=Segments(layout_row,self.layout_choice,style_bank.LAYOUTS)
         self.layout_choice.trace_add("write",lambda *_:self.change_layout() if not self.sync_layout else None)
         self.sync_layout=False
         def sync(*_):
@@ -765,7 +861,11 @@ class StudioMixin(TimelineMixin):
         self.motion_combo=ttk.Combobox(motion_row,values=style_bank.MOTIONS,textvariable=self.motion,
                                       state="readonly",width=5)
         self.motion_combo.pack(side="left",expand=True,fill="x")
-        self.motion_combo.bind("<<ComboboxSelected>>",lambda e:self.write_on.set(True))
+        def motion_selected(_):
+            self.write_on.set(True)
+            if self.motion.get()=="大字" and self.out_motion.get()=="退格":
+                self.out_motion.set("切出")
+        self.motion_combo.bind("<<ComboboxSelected>>",motion_selected)
         label(motion_row,"    退场  ")
         self.exit_combo=ttk.Combobox(motion_row,values=style_bank.EXITS,textvariable=self.out_motion,
                                     state="readonly",width=5)
@@ -781,22 +881,48 @@ class StudioMixin(TimelineMixin):
         switch(rhythm,"",self.natural)
         surface=field("质感")
         Segments(surface,self.texture,style_bank.TEXTURES)
-        f=field("边缘")
+        edge_row=f=field("边缘")
         self.color_btn=swatch(f,self.shade.get(),self.pick_shade)
         self.shade.trace_add("write",lambda *_:self.color_btn.configure(bg=self.shade.get()))
         Segments(f,self.edge,("无","柔影","描边"))
-        f=field("入场 秒",7)
+        timing_row=f=field("入场 秒",7)
         spin(f,self.enter_dur)
         self.enter_input=f.winfo_children()[-1]
         label(f,"    退场   ")
         spin(f,self.exit_dur)
         self.exit_input=f.winfo_children()[-1]
+        live_hint=tk.StringVar()
+        live_note=ttk.Label(sf,textvariable=live_hint,style="Hint.TLabel",wraplength=245)
         def adapt(*_):
             is_hand=self.style.get()=="D"
             is_new=self.style.get() in ("D","M")
             writing=self.motion.get()=="书写"
-            if self.arrangement.get()=="斜排" and not self.vertical.get():
-                tilted.pack(fill="x",before=motion_row,pady=4)
+            big=self.motion.get()=="大字"
+            dedicated=self.style.get()=="M" and self.collection.get() in style_bank.LIVE_SECTIONS
+            size_unit.set("  %     颜色 " if big else "  px     颜色 ")
+            size_input.configure(to=90 if big else 400)
+            self.exit_combo.configure(values=style_bank.EXITS[:-1] if big or is_hand else style_bank.EXITS)
+            self.motion_combo.configure(values=style_bank.MOTIONS if is_hand else style_bank.MOTIONS+style_bank.LIVE_MOTIONS)
+            if dedicated and self.motion.get() in style_bank.LIVE_MOTIONS:
+                live_note.pack_forget()
+                motion_row.pack_forget()
+                timing_row.pack_forget()
+            else:
+                if not motion_row.winfo_manager():
+                    motion_row.pack(fill="x",before=surface,pady=6)
+                    timing_row.pack(fill="x",after=edge_row,pady=6)
+            if not dedicated and self.motion.get() in style_bank.LIVE_MOTIONS:
+                live_hint.set("字号按画面短边百分比计算。入场 0 按整句均分，每次显示一个字。" if big else
+                              "入场控制打字时长，退场选「退格」可逐字删除。用 \\n 分行。")
+                live_note.pack(fill="x",after=motion_row,pady=3)
+            else:
+                live_note.pack_forget()
+            if big and dedicated:
+                layout_row.pack_forget()
+            elif not layout_row.winfo_manager():
+                layout_row.pack(fill="x",before=motion_row if motion_row.winfo_manager() else surface,pady=6)
+            if self.arrangement.get()=="斜排" and not self.vertical.get() and not big:
+                tilted.pack(fill="x",after=layout_row,pady=4)
             else:
                 tilted.pack_forget()
             if is_hand:
@@ -817,7 +943,7 @@ class StudioMixin(TimelineMixin):
             self.exit_input.configure(state="disabled" if is_new and self.out_motion.get()=="切出" else "normal")
             for combo in (self.motion_combo,self.exit_combo):
                 combo.configure(state="readonly" if is_new else "disabled")
-        for var in (self.arrangement,self.vertical,self.style,self.write_on,self.motion,self.out_motion):
+        for var in (self.arrangement,self.vertical,self.style,self.collection,self.write_on,self.motion,self.out_motion):
             var.trace_add("write",adapt)
         adapt()
         f=field("强调词",7)
@@ -870,6 +996,7 @@ class StudioMixin(TimelineMixin):
         route_scroll(c)
 
     def reset_line(self):
+        self.line_style.set("跟随全局")
         for v in self.line_fields.values():
             v.set("")
         self.apply_line()

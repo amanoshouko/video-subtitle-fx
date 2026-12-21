@@ -43,6 +43,7 @@ class EditorMixin:
         self._history_job = None
         self._restoring = False
         self._undo, self._redo = [], []
+        self._live_profiles = {}
         self._last = self.snapshot()
         self._saved = self.project_data()
         self._cursor = "1.0"
@@ -77,7 +78,8 @@ class EditorMixin:
         if self.lyric.get("1.0","end-1c") == self._last["lyrics"]:
             self._cursor = self.lyric.index("insert")
         line = self.lyric.get(f"{self._line}.0", f"{self._line}.end")
-        params = self.split_suffix(line)[3]
+        _,_,style,params,_ = self.split_suffix(line)
+        self.line_style.set(style or "跟随全局")
         self.draw_rows(True)
         self.line_title.set(f"第 {self._line} 行  ·  留空跟随全局")
         for k,v in self.line_fields.items():
@@ -87,21 +89,25 @@ class EditorMixin:
         if self.beat_mode:
             return
         line = self.lyric.get(f"{self._line}.0", f"{self._line}.end")
-        body, _, style, _, _ = self.split_suffix(line)
+        body,_,_,params,_ = self.split_suffix(line)
+        style = self.line_style.get()
         if not body or body.startswith("#"):
             self.status.set("请先在歌词中选中要调整的一行")
             return
-        suffix = (" @" + style) if style else ""
+        suffix = "" if style=="跟随全局" else " @"+style
+        if "beats" in params:
+            suffix += self.api.beat_suffix(params["beats"])
         for key, var in self.line_fields.items():
             raw = var.get().strip()
             if raw:
                 try:
                     value = int(raw) if key == "size" else float(raw)
-                    lo, hi = (8,400) if key == "size" else (0,1)
+                    big=style=="副歌" or (style=="跟随全局" and self.motion.get()=="大字")
+                    lo, hi = (8,90 if big else 400) if key == "size" else (0,1)
                     if not lo <= value <= hi:
                         raise ValueError
                 except (ValueError, OverflowError):
-                    messagebox.showwarning("本行参数", "横向和纵向填 0~1，字号填 8~400 的整数")
+                    messagebox.showwarning("本行参数", "横向和纵向填 0~1，字号填 8~90%（副歌）或 8~400 px")
                     return
                 suffix += f" @{key}={value}"
         self.commit_edit()
@@ -110,10 +116,19 @@ class EditorMixin:
         self.commit_edit()
         self.redraw_editor()
 
+    def live_profiles(self,params):
+        # 只替换当前这套，历史记录中的另一套也不能被后续编辑改写。
+        profiles=dict(self._live_profiles)
+        section=style_bank.LIVE_SECTIONS.get(params["collection"])
+        if section and params["style"]=="M":
+            profiles[section]={k:params[k] for k in STYLE_KEYS+("ink","accent")}
+        return profiles
+
     def snapshot(self):
         params = {k:getattr(self,k).get() for k in STYLE_KEYS + TIMING_KEYS}
         params.update(ink=list(self.ink), accent=list(self.accent))
-        return {"lyrics":self.lyric.get("1.0","end-1c"), "params":params}
+        return {"lyrics":self.lyric.get("1.0","end-1c"), "params":params,
+                "live_profiles":self.live_profiles(params)}
 
     def text_changed(self, event):
         if self.lyric.edit_modified():
@@ -172,7 +187,9 @@ class EditorMixin:
             if type(params.get(key)) != type(getattr(self,key).get()):
                 raise ValueError(f"参数缺失或格式不对 · {key}")
         if "style" in keys:
-            if (params["motion"] not in style_bank.MOTIONS or params["out_motion"] not in style_bank.EXITS
+            if params["cut_mode"] not in style_bank.CUT_MODES or params["cut_fx"] not in style_bank.CUT_EFFECTS:
+                raise ValueError("未知的副歌切字模式或动效")
+            if (params["motion"] not in style_bank.MOTIONS+style_bank.LIVE_MOTIONS or params["out_motion"] not in style_bank.EXITS
                     or params["arrangement"] not in ("横排","斜排","自由")):
                 raise ValueError("未知的动画或排版选项")
             if params["edge"] not in ("无","柔影","描边") or params["texture"] not in style_bank.TEXTURES:
@@ -188,10 +205,21 @@ class EditorMixin:
                         type(v)!=int or not 0<=v<=255 for v in rgb):
                     raise ValueError("颜色应为三个 RGB 数值")
 
+    def validate_profiles(self,state):
+        profiles=state.get("live_profiles",{})
+        if not isinstance(profiles,dict):
+            raise ValueError("盗作 Live 参数表格式不正确")
+        for section,profile in profiles.items():
+            self.validate_settings(profile,STYLE_KEYS)
+            if (section not in style_bank.LIVE_CARDS or profile["style"]!="M"
+                    or profile["collection"]!=style_bank.LIVE_CARDS[section]):
+                raise ValueError("盗作 Live 主副歌参数不匹配")
+
     def restore(self, state, cursor="1.0"):
         self._restoring = True
         try:
             p = state["params"]
+            self._live_profiles = dict(state.get("live_profiles",{}))
             for k in STYLE_KEYS + TIMING_KEYS:
                 getattr(self,k).set(p[k])
             self.style_label.set(self.styles[p["style"]])
@@ -274,6 +302,7 @@ class EditorMixin:
                     or not isinstance(data.get("lyrics"),str) or not isinstance(data.get("video"),str)):
                 raise ValueError("请选择由「保存工程」生成的 JSON")
             self.validate_settings(data.get("params"), STYLE_KEYS+TIMING_KEYS)
+            self.validate_profiles(data)
             self.validate_settings(data.get("output"), OUTPUT_KEYS)
         except (ValueError,OSError,TypeError) as e:
             messagebox.showerror("工程未打开",str(e))
@@ -321,6 +350,7 @@ class EditorMixin:
             raise ValueError("预设文件格式错误")
         for p in data.values():
             self.validate_settings(p,STYLE_KEYS)
+            self.validate_profiles(p)
         return data
 
     def save_preset(self):
@@ -333,8 +363,11 @@ class EditorMixin:
             data = self.read_presets()
             if name in data and not messagebox.askyesno("覆盖预设", f"更新「{name}」？"):
                 return
-            p = self.snapshot()["params"]
+            state = self.snapshot()
+            p = state["params"]
             data[name] = {k:p[k] for k in STYLE_KEYS+("ink","accent")}
+            if state["live_profiles"]:
+                data[name]["live_profiles"]=state["live_profiles"]
             write_json(self.preset_path, data)
             self.preset_combo.configure(values=list(data))
             self.status.set("已存预设 · "+name)
@@ -348,13 +381,16 @@ class EditorMixin:
         self.commit_edit()
         state=self.snapshot()
         family="手写" if name in self.api.PENS else name
-        state["params"].update(style_bank.patch(family,self.api))
+        section=style_bank.LIVE_SECTIONS.get(family)
+        saved=state["live_profiles"].get(section)
+        state["params"].update(saved or style_bank.patch(family,self.api))
         if name in self.api.PENS:
             state["params"].update(self.api.PENS[name])
         self.restore_preset(state)
         self.inspector.yview_moveto(0)
         self.settings_tab(0)
-        self.status.set("已套用「"+name+"」 · 保留原文、位置和字号")
+        note="已恢复本工程的"+section+"设置" if saved else "可在「本句」指定主歌或副歌" if section else "保留原文、位置和字号"
+        self.status.set("已套用「"+name+"」 · "+note)
 
     def apply_pen(self,name):
         if self.beat_mode:
@@ -374,6 +410,7 @@ class EditorMixin:
         self.commit_edit()
         state = self.snapshot()
         state["params"].update({k:p[k] for k in STYLE_KEYS+("ink","accent")})
+        state["live_profiles"].update(p.get("live_profiles",{}))
         self.restore_preset(state)
 
     def restore_preset(self,state):
@@ -415,13 +452,14 @@ class EditorMixin:
             tree.column("coverage",width=100,anchor="center")
             text = self.segs[min(max(0,self.cur_idx),len(self.segs)-1)]["text"]
             kana = self.kana.get()
+            moonlight = self.params().get("moonlight",False)
             def assess(index=0):
                 if not win.winfo_exists() or index>=len(self.fonts):
                     return
                 path=style_bank.font_path(self.fonts[index][0],self.api)
                 note="文件缺失"
                 if path:
-                    _,readings,missing=self.api._font_text(text,path,kana)
+                    _,readings,missing=self.api._font_text(text,path,kana,moonlight)
                     note=f"本句缺 {len(missing)} 字" if missing else "需转假名" if readings else "本句齐全"
                 tree.set(str(index),"coverage",note)
                 self.after(5,assess,index+1)
@@ -476,7 +514,9 @@ class EditorMixin:
              "在画面上拖动本句。时间轴点击定位，拖动色块改起点，滚轮平移，Ctrl+滚轮缩放。\n"
              "分割按播放头比例拆字，吸附靠近播放头或声音起点。自动对齐仅找本句附近的声音突增。"),
             ("风格库", "Ctrl+G 选择风格，悬停看动画。套用后可改字体、排版、入场、退场和质感。\n"
-             "强调词填写要变色的原文片段。自由排版会错开各行，字面 \\n 指定换行。"),
+             "强调词填写要变色的原文片段。自由排版会错开各行，字面 \\n 指定换行。\n"
+             "盗作 Live 可在「本句」选主歌或副歌，也可在行尾写 @主歌 或 @副歌。\n"
+             "主副歌分别保存参数。副歌选「逐字打点」后点「点拍本句」，空格定字、退格撤回、Esc 结束。"),
             ("缺字", "字体菜单会检查本句。日文缺字默认转成同字体的假名，原歌词保持不变。\n"
              "中文歌词建议整句选择霞鹜文楷、思源宋体或 Noto Sans SC，关闭日文缺字转假名。"),
             ("手写", "日记、夏日、情绪只替换笔迹和字体。自然运笔按笔程调速，干笔在小字时自动弱化。\n"

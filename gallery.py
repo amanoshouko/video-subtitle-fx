@@ -14,13 +14,20 @@ def sample(app,name):
     if name in app.api.PENS:
         patch.update(app.api.PENS[name])
     state = app.style_state()
+    section=style_bank.LIVE_SECTIONS.get(family)
+    if section:
+        patch=app.live_profiles(state).get(section,patch)
     state.update(patch)
-    state.update(pos_x="0.5",pos_y="0.5",size="74" if family!="极简" else "49",
+    state.update(pos_x="0.5",pos_y="0.5",size=patch.get("size","74" if family!="极简" else "49"),
                  keyword="呼吸" if family=="设计排版" else "")
+    if state["motion"]=="打字":
+        state["size"]="74"
     params = style_bank.render_params(state,app.api)
     text = style_bank.CARDS[family][0]
     seg = dict(text=text,style=state["style"],params=params,t0=0.,
                dur=params["enter_dur"]+1.05+params["exit_dur"])
+    if params.get("motion")=="大字":
+        seg["dur"]=1.6
     return seg
 
 
@@ -39,7 +46,8 @@ class Gallery(tk.Toplevel):
         self.active=None
         self.cards={}
         self.tw=min(268,max(180,(app.winfo_screenwidth()-90)//3))
-        self.th=min(126,max(72,(app.winfo_screenheight()-348)//3))
+        rows=(len(app.api.PENS)+len(style_bank.CARDS)+1)//3
+        self.th=min(126,max(48,(app.winfo_screenheight()-178)//rows-51))
         top=tk.Frame(self,bg=P.BG)
         top.pack(fill="x",padx=21,pady=(16,12))
         tk.Label(top,text="风格库",font=("Microsoft YaHei UI",-21,"bold"),bg=P.BG,fg=P.FG).pack(side="left")
@@ -49,7 +57,7 @@ class Gallery(tk.Toplevel):
         grid.pack(padx=16)
         for i,name in enumerate([*app.api.PENS,*list(style_bank.CARDS)[1:]]):
             self.make_card(grid,i,name)
-        tk.Label(self,text="保留当前歌词、打点、位置和字号。带独立样式标记的句子仍优先使用行尾设置。",
+        tk.Label(self,text="保留歌词和打点。盗作 Live 会恢复主歌或副歌各自的设置，可在「本句」指定风格。",
                  wraplength=3*self.tw,anchor="w",font=("Microsoft YaHei UI",-13),fg=P.FG_DIM,
                  bg=P.BG).pack(padx=21,pady=(10,16),fill="x")
         self.update_idletasks()

@@ -349,13 +349,26 @@ class TimelineMixin:
             if not s["t0"]+.05<t<end-.05 or len(txt)<2:
                 break
             k=max(1,min(len(txt)-1,round(len(txt)*(t-s["t0"])/(end-s["t0"]))))
+            left_suffix=right_suffix=r["suffix"]
+            beats=r["params"].get("beats")
+            if beats:
+                # 逐字点拍只记录后续字的相对秒数。拆句后从新句首重新计时。
+                positions=[j for j,ch in enumerate(txt.replace("\\n","  ")) if not ch.isspace()]
+                if len(positions)<2:
+                    break
+                delta=round(t-s["t0"],2)
+                count=min(len(positions)-1,1+sum(v<delta for v in beats))
+                k=positions[count]
+                suffix=self.api.RE_BEATS.sub("",r["suffix"])
+                left_suffix=suffix+self.api.beat_suffix(beats[:count-1])
+                right_suffix=suffix+self.api.beat_suffix([v-delta for v in beats[count:] if v>delta])
             if txt[k-1:k+1]=="\\n":
                 break
             self.commit_edit()
             line=self._line
-            self.set_line_time(line,r["t0"],txt[:k].rstrip(),r["suffix"])
+            self.set_line_time(line,r["t0"],txt[:k].rstrip(),left_suffix)
             stamp=self.api.fmt_mmss(t-self.offset_value())
-            self.lyric.insert(f"{line}.end",f"\n[{stamp}] "+txt[k:].lstrip()+r["suffix"])
+            self.lyric.insert(f"{line}.end",f"\n[{stamp}] "+txt[k:].lstrip()+right_suffix)
             self._jump_to(line+1)
             self.commit_edit()
             self._pv_paused_at=None

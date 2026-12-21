@@ -2,16 +2,34 @@
 import math
 import os
 
+LIVE_DEFAULTS = dict(hold_time="0.32", cursor_width="10", blink_hz="1.09",
+                     cut_mode="整句均分", cut_interval="0.25", cut_fx="硬切",
+                     cut_duration="0.12", glow_strength="48", glow_range="40")
+CUT_MODES = ("整句均分","固定间隔","逐字打点")
+CUT_EFFECTS = ("硬切","闪现","淡入","冲击放大")
 DEFAULTS = dict(arrangement="横排", angle="-12", leading="123", motion="书写",
-                out_motion="淡出", keyword="", collection="", multiline=False)
+                out_motion="淡出", keyword="", collection="", multiline=False, **LIVE_DEFAULTS)
 LAYOUTS = ("横排","竖排","斜排","自由")
 MOTIONS = ("静态","淡入","逐字","书写","滑入","弹入","光尘")
-EXITS = ("淡出","墨散","切出")
+LIVE_MOTIONS = ("打字","大字")
+EXITS = ("淡出","墨散","切出","退格")
+LIVE_CARDS = {"主歌":"盗作 Live · 主歌", "副歌":"盗作 Live · 副歌"}
+LIVE_SECTIONS = {name:section for section,name in LIVE_CARDS.items()}
 TEXTURES = ("清墨","干笔","柔光","颗粒")
 # 标题、示例文案、说明、背景两端颜色、字体文件、覆盖参数
 CARDS = {
     "手写": ("あの夏へ","行书  /  自然运笔","#283b46","#15222c","ShokakiSarari.ttf",
              dict(style="D",motion="书写",enter_dur="1.8",spacing="1.5",slant="12",opacity="94")),
+    "月光 Live": ("君の目を見た","原迹逐笔","#0b1b25","#030a11","ShokakiSarari.ttf",
+             dict(style="D",motion="书写",enter_dur="1.55",spacing="0",slant="0",
+                  thickness="细",hand_style="月光",ink=[246,249,255],exit_dur="0.24")),
+    LIVE_CARDS["主歌"]: ("君は映画を\nずっと観ている","打字 / 退格","#493a9a","#140f44","NotoSansSC-VF.ttf",
+             dict(motion="打字",out_motion="退格",enter_dur="2.2",exit_dur="0.55",
+                  pos_x="0.5",pos_y="0.5",size="96",spacing="33",leading="168",
+                  texture="柔光",ink=[255,249,251])),
+    LIVE_CARDS["副歌"]: ("偽感","单字切换","#188375","#043337","NotoSansSC-VF.ttf",
+             dict(motion="大字",out_motion="切出",enter_dur="0",exit_dur="0",
+                  pos_x="0.5",pos_y="0.5",size="72",thickness="细",texture="柔光")),
     "电影": ("光の行方","宋体  /  柔影淡入","#503b35","#16151a",None,
              dict(thickness="细",spacing="21",edge="柔影",enter_dur="0.85",exit_dur="0.55",ink=[255,240,215])),
     "极简": ("夏の余白","细字  /  竖排逐字","#405e65","#1a3037","NotoSansSC-VF.ttf",
@@ -52,6 +70,12 @@ def font_path(label,api):
             return path if os.path.isfile(path) else None
 
 
+def live_params(section,api):
+    """行尾独立风格也从同一张卡取值，避免继承全局的手写字体、斜排或淡出。"""
+    state=patch(LIVE_CARDS[section],api)
+    return render_params(dict(state,keyword="",rule=False,write_dur=".38"),api)
+
+
 def render_params(state,api):
     def number(key,default,low,high):
         try:
@@ -83,8 +107,20 @@ def render_params(state,api):
         params.pop("angle")
     if style=="M" or (style=="D" and state["motion"]!="书写"):
         params["motion"]=state["motion"]
+    if params.get("motion")=="打字":
+        params.update(hold_time=number("hold_time",.32,0,60),
+                      cursor_width=number("cursor_width",10,0,25)/100,
+                      blink_hz=number("blink_hz",1.09,0,5))
+    elif params.get("motion")=="大字":
+        params.update(size=int(number("size",72,8,90)),cut_mode=state["cut_mode"],
+                      cut_interval=number("cut_interval",.25,.05,2),cut_fx=state["cut_fx"],
+                      cut_duration=number("cut_duration",.12,0,.5),
+                      glow_strength=number("glow_strength",48,0,100)/100,
+                      glow_range=number("glow_range",40,0,100)/100)
     params.update(api.THICKNESS.get(state["thickness"],api.THICKNESS["正常"]))
     params.update(api.HAND_STYLES.get(state["hand_style"],api.HAND_STYLES["自然"]))
+    if style=="D" and state.get("collection")=="月光 Live":
+        params["moonlight"]=True
     path=font_path(state["font_label"],api)
     if path:
         params["font"]=path

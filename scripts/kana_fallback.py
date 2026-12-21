@@ -95,11 +95,11 @@ def _has_ink(font_path, ch):
     return ok
 
 
-def coverage(font_path, text):
+def coverage(font_path, text, extra=None):
     """返回 (有字形的字符集合, 缺字的字符列表)。"""
     ok, miss = set(), []
     for ch in text:
-        if _has_ink(font_path, ch):
+        if (extra and extra(ch)) or _has_ink(font_path, ch):
             ok.add(ch)
         elif ch not in miss:
             miss.append(ch)
@@ -110,9 +110,9 @@ def coverage(font_path, text):
 _JAPANESE = re.compile(r"([一-鿿々ぁ-ゖァ-ヺー]+)")
 
 
-def convert(text, font_path):
+def convert(text, font_path, extra=None):
     """仅将含缺字的词换成同字体可画出的平假名，无法确认时原样保留。"""
-    ok, miss = coverage(font_path, text)
+    ok, miss = coverage(font_path, text, extra)
     if not miss:
         return text, []
     if _KAKASI is None:
@@ -133,7 +133,7 @@ def convert(text, font_path):
             if all(c in ok for c in orig):
                 out.append(orig)
                 continue
-            if not (re.fullmatch(r"[ぁ-ゖー]+", hira) and all(_has_ink(font_path,c) for c in hira)):
+            if not (re.fullmatch(r"[ぁ-ゖー]+", hira) and not coverage(font_path,hira,extra)[1]):
                 hira = None
             out.append(hira or orig)
             report.append({"orig": orig, "kana": hira})

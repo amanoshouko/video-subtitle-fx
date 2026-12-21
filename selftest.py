@@ -63,6 +63,16 @@ def verify_widgets(app):
     app.deiconify()
     app.update()
     app.update_idletasks()
+    if os.name=="nt":
+        import ctypes
+        user32=ctypes.windll.user32
+        hwnd=user32.GetParent(app.winfo_id())
+        icons=[user32.SendMessageW(hwnd,0x7f,k,0) for k in (0,1)]
+        check("任务栏和标题栏分别加载大小图标",all(icons) and icons[0]!=icons[1])
+        with Image.open(G.ICO) as icon:
+            check("桌面图标包含透明背景和常用缩放尺寸",
+                  all((n,n) in icon.ico.sizes() and icon.ico.getimage((n,n)).getpixel((0,0))[3]==0
+                      for n in (16,20,24,32,40,48,64,96,128,256)))
     for _ in range(10):
         app.update()
         time.sleep(0.06)
@@ -982,7 +992,7 @@ def verify_gallery(app):
     old=app.project_data()
     win=app.show_gallery()
     app.update_idletasks()
-    check("风格库九张实际缩略图和快捷键",len(win.cards)==9 and app.bind("<Control-g>")
+    check("风格库十二张实际缩略图和快捷键",len(win.cards)==12 and app.bind("<Control-g>")
           and all(c.still.width()>150 for c,_,_ in win.cards.values()))
     win.play("氛围")
     check("悬停动画独立，不改工程",win.job is not None and app.project_data()==old)
@@ -1002,8 +1012,58 @@ def verify_gallery(app):
         frame=render_one(seg["text"],seg["style"],seg["params"],840,400,
                          t=seg["params"]["enter_dur"]+.1,t0=0,dur=seg["dur"])
         gallery_frames.append(frame)
-    check("七类风格都有不同的透明出帧",len({x.tobytes() for x in gallery_frames})==7
+    check("十类风格都有不同的透明出帧",len({x.tobytes() for x in gallery_frames})==10
           and all(ink_of(x)>100 and x.getpixel((0,0))[3]==0 for x in gallery_frames))
+    app.apply_collection("盗作 Live · 主歌")
+    verse=app.params()
+    check("盗作主歌居中且无相邻句重叠",verse["motion"]=="打字" and verse["out_motion"]=="退格"
+          and verse["x"]==verse["y"]==.5 and app.segs[0]["dur"]==3.9)
+    def typed(t):
+        return render_one("映画館\n光影","M",verse,960,540,t=t,t0=0,dur=4.)
+    cursor,part,whole=typed(0),typed(.98),typed(2.3)
+    x,y,r,b=cursor.getbbox()
+    check("首帧只有竖线，逐字输出后换行左对齐",b-y>6*(r-x)>0 and part.getbbox()[2]>r+200
+          and whole.getbbox()[3]>b+140 and abs(whole.crop((0,270,960,540)).getbbox()[0]-x)<25)
+    check("退格逐字回到原位置，光标停顿时闪烁",part.tobytes()==typed(3.78).tobytes()
+          and typed(3.98).tobytes()==cursor.tobytes() and ink_of(typed(2.9))<ink_of(whole))
+    app.line_style.set("副歌")
+    app.apply_line()
+    single=G.prepare_segment(app.segs[0],"M",verse)
+    check("本句可切到副歌，保留原文与其他行",single["params"]["motion"]=="大字"
+          and single["text"]==app.segs[0]["text"]=="青空の下、风吹过" and app.segs[1]["style"]=="B")
+    app.undo()
+    app.undo()
+    app.apply_collection("盗作 Live · 副歌")
+    solo=app.params()
+    def screen(t,txt="偽 \n感"):
+        return render_one(txt,"M",solo,960,540,t=t,t0=0,dur=2.)
+    x,y,r,b=screen(1).getbbox()
+    check("副歌单字铺屏居中，空格和换行不占拍",b-y>540*.6 and abs(x+r-960)<4 and abs(y+b-540)<4
+          and screen(.99).tobytes()==screen(0,"偽").tobytes()
+          and screen(1).tobytes()==screen(0,"感").tobytes()!=screen(0,"偽").tobytes())
+    lines,errs=G.parse_lyrics("0.0 歌 @主歌\n2.0 偽 @副歌\n2.2 感 @副歌 @x=.4")
+    check("主副歌支持密集逐字打点和位置覆盖",not errs and [s["dur"] for s in lines[:2]]==[2.,.2]
+          and G.prepare_segment(lines[0],"D",solo)["params"]["motion"]=="打字"
+          and G.prepare_segment(lines[2],"D",verse,.25,source=(1920,1080))["params"]["x"]==.4)
+    app.undo()
+    app.apply_collection("月光 Live")
+    live = dict(app.params(),size=96,x=.5,y=.5)
+    def moon_frame(text, t=2.):
+        return render_one(text,"D",live,1920,360,t=t,t0=0,dur=3.)
+    phrase = "君の目を見た 何も言えず僕は歩いた"
+    completed = moon_frame(phrase)
+    left,top,right,bottom = completed.getbbox()
+    check("月光保留原图长撇和整句跨度",live.get("moonlight") and
+          1640 < right-left < 1670 and 200 < bottom-top < 225 and
+          moon_frame("君").getbbox()[3]-moon_frame("君").getbbox()[1]>170)
+    partial = moon_frame(phrase,.7)
+    check("月光中途逐笔显现、停笔稳定",moon_frame(phrase,0).getbbox() is None
+          and 0<ink_of(partial)<ink_of(completed)
+          and np.all(np.asarray(partial.getchannel("A"))<=np.asarray(completed.getchannel("A")))
+          and completed.tobytes()==moon_frame(phrase,2.3).tobytes())
+    check("月光支持换词和独立补字",all(ink_of(moon_frame(ch))>50 for ch in "僕の音楽と夏風花"))
+    app.undo()
+    check("撤销月光恢复原有渲染",app.collection.get()=="电影" and "moonlight" not in app.params())
     app.layout_choice.set("竖排")
     app.motion.set("逐字")
     app.texture.set("颗粒")
@@ -1031,7 +1091,7 @@ def verify_gallery(app):
     check("入场时长可调，动画完成字面一致",
           ink_of(sample(.24,motion="淡入",enter_dur=.35),180)>ink_of(sample(.24,motion="淡入",enter_dur=2.),180)
           and len({sample(motion=m,vertical=False).tobytes() for m in style_bank.MOTIONS})==1)
-    check("退场可选淡出、墨散和切出",len({sample(2.79,out_motion=m).tobytes() for m in style_bank.EXITS})==3)
+    check("退场可选淡出、墨散、切出和退格",len({sample(2.79,out_motion=m).tobytes() for m in style_bank.EXITS})==4)
     dust=sample(.38,motion="光尘")
     G.R.composition._particles.cache_clear()
     G.R.composition.grain.cache_clear()
@@ -1041,7 +1101,7 @@ def verify_gallery(app):
     import kana_fallback as kana
     probe="窗外的风吹过，夏の空。だから僕は音楽を辞めた。海风吹过，我们明天再见。"
     check("六款排印模板整句字形齐全",all(not kana.coverage(gallery.sample(app,n)["params"]["font"],probe)[1]
-          for n in style_bank.CARDS if n!="手写"))
+          for n in style_bank.CARDS if style_bank.patch(n,G)["style"]=="M"))
     font=str(Path(G.FONT_DIR)/"ShokakiSarari.ttf")
     raw=dict(text="薔薇が綺麗",params=dict(font=font))
     for code in ("D","M"):
@@ -1105,6 +1165,16 @@ def verify_gallery(app):
             "-i",output["prores"],"-frames:v","1","-pix_fmt","rgba","-f","rawvideo","-"],creationflags=G.CREATE_NO_WINDOW)
         alpha=np.frombuffer(result,np.uint8)[3::4]
         check("组合样式 ProRes 解码有字且背景透明",alpha.max()>40 and (alpha==0).mean()>.75)
+        live_lines,_=G.parse_lyrics("0.0 光影 @主歌 @size=48\n1.0 偽感 @副歌")
+        output=G.render_job(dict(opts,segs=live_lines,formats=["png"],name="盗作",end=2.6))
+        matches=[]
+        for frame_no in (1,5,10,11,25):
+            t=(frame_no-1)/10
+            ref=G.prepare_segment(live_lines[int(t>=1.)],"M",opts["params"])
+            expected_frame=render_one(ref["text"],"M",ref["params"],840,400,t=t,t0=ref["t0"],dur=ref["dur"])
+            with Image.open(Path(output["png"])/f"sub_{frame_no:04d}.png") as im:
+                matches.append(im.tobytes()==expected_frame.tobytes() and ink_of(im)>0)
+        check("盗作打字、退格和副歌切换的 PNG 与预览逐像素一致",all(matches))
         line=dict(raw,style="M",t0=0.,dur=2.)
         opts.update(segs=[line],kana=True,name="同字体",formats=["png"],end=.2,params=dict(motion="静态",size=56))
         logs=[]
@@ -1114,6 +1184,142 @@ def verify_gallery(app):
             image=render_one(ref["text"],"M",ref["params"],840,400,t=.1,t0=0,dur=2.)
             check("假名预览和导出逐像素一致，日志记录读音",im.tobytes()==image.tobytes()
                   and ink_of(image)>100 and any("薔薇→ばら" in log for log in logs))
+
+
+def verify_live_profiles(app):
+    import style_bank
+    from pathlib import Path
+    from unittest.mock import patch
+    print("\n[盗作 Live] 独立面板、切字、点拍和保存")
+    app.video.set("")
+    app.offset.set("0")
+    app.lyric.replace("1.0","end-1c","0.00 夜空 @主歌\n2.00 光影音 @副歌 @x=0.4\n4.00 月 @主歌")
+    app.lyric.mark_set("insert","2.0")
+    app.redraw_editor()
+    app.apply_collection("盗作 Live · 主歌")
+    app.update_idletasks()
+    check("主歌显示专属控件",app.verse_panel.winfo_ismapped() and not app.chorus_panel.winfo_ismapped())
+    app.enter_dur.set(".6")
+    app.exit_dur.set(".3")
+    app.hold_time.set(".8")
+    app.blink_hz.set("0")
+    app.cursor_width.set("18")
+    app.size.set("58")
+    app.pos_y.set(".37")
+    app.ink=(255,170,90)
+    app.live_buttons["副歌"].invoke()
+    app.cut_mode.set("固定间隔")
+    app.cut_interval.set(".24")
+    app.cut_fx.set("冲击放大")
+    app.cut_duration.set(".16")
+    app.glow_range.set("80")
+    app.glow_strength.set("72")
+    app.size.set("64")
+    app.ink=(100,210,255)
+    app.update_idletasks()
+    check("副歌按模式显示间隔与动效时长",app.chorus_panel.winfo_ismapped()
+          and app.interval_row.winfo_ismapped() and app.effect_time_row.winfo_ismapped()
+          and not app.live_beat_row.winfo_ismapped() and not app.verse_panel.winfo_ismapped())
+    app.live_buttons["主歌"].invoke()
+    check("主歌恢复字号、颜色、时长和光标",app.size.get()=="58" and app.ink==(255,170,90)
+          and app.enter_dur.get()==".6" and app.hold_time.get()==".8" and app.cursor_width.get()=="18")
+    app.undo()
+    check("切换撤销恢复副歌",app.size.get()=="64" and app.cut_fx.get()=="冲击放大")
+    app.redo()
+    app.apply_collection("电影")
+    def resolved(i):
+        return G.prepare_segment(app.segs[i],app.style.get(),app.params())["params"]
+    v,c=resolved(0),resolved(1)
+    check("其他全局样式下两套行尾参数独立，单行位置优先",v["color"]==(255,170,90) and v["y"]==.37
+          and v["cursor_width"]==.18 and v["size"]==58 and c["size"]==64 and c["x"]==.4
+          and c["glow_strength"]==.72 and c["glow_range"]==.8 and c["cut_interval"]==.24)
+    def verse(t,**kw):
+        return render_one("夜空","M",dict(v,**kw),800,450,t=t,t0=0,dur=2.)
+    check("光标可隐藏、常亮或按频率闪烁",verse(0,cursor_width=0).getbbox() is None
+          and ink_of(verse(0,cursor_width=.04))<ink_of(verse(0))
+          and verse(.8).tobytes()==verse(1.3).tobytes()!=verse(1.3,blink_hz=1.).tobytes())
+    enter,exit_time=G.R.typing_times(1.,v)
+    check("短句留足所设停顿并保持打字退格比例",abs(enter+exit_time-.2)<1.e-6 and abs(enter/exit_time-2)<1.e-6)
+    def solo(t,**kw):
+        return render_one("光影音","M",dict(c,**kw),720,400,t=t,t0=0,dur=2.)
+    check("四种切字动效有独立画面且完成后字形一致",
+          len({solo(.03,cut_fx=fx).tobytes() for fx in style_bank.CUT_EFFECTS})==4
+          and len({solo(.21,cut_fx=fx).tobytes() for fx in style_bank.CUT_EFFECTS})==1)
+    check("发光范围和强度分别生效",ink_of(solo(.21),5)>ink_of(solo(.21,glow_strength=0),5)
+          and solo(.21,glow_range=.2).tobytes()!=solo(.21).tobytes())
+    check("固定间隔按时换字、过短自动压缩、末字停留",
+          [G.R.solo_step(t,2.,3,c)[0] for t in (.2,.24,.48,1.99)]==[0,1,2,2]
+          and G.R.solo_step(.21,.3,3,c)[0]==2 and G.R.solo_step(.3,2.,3,dict(c,cut_mode="整句均分"))[0]==0)
+    app.apply_collection("盗作 Live · 副歌")
+    app.cut_mode.set("逐字打点")
+    app.finish_edit()
+    app.update_idletasks()
+    check("切回副歌自动恢复并显示逐字点拍",app.ink==(100,210,255) and app.cut_fx.get()=="冲击放大"
+          and app.live_beat_row.winfo_ismapped() and not app.interval_row.winfo_ismapped())
+    app.video.set(G.__file__)
+    app.lead.set("0")
+    app._jump_to(2)
+    with patch.object(app,"open_audio",return_value=True),patch.object(app,"beat_play_here"), \
+         patch.object(app,"audio_pos",side_effect=[2000,2310,2560,2790]):
+        app.beat_current_chorus()
+        app.beat_tap()
+        app.beat_tap()
+        app.beat_back()
+        app.beat_tap()
+        app.beat_tap()
+        app.beat_end()
+    app.video.set("")
+    tapped=resolved(1)
+    check("点拍可退一字重打且整句不拆行",len(app.segs)==3 and tapped["beats"]==[.56,.79]
+          and app.segs[1]["text"]=="光影音" and tapped["x"]==.4
+          and [G.R.solo_step(t,2.,3,tapped)[0] for t in (.55,.56,.79)]==[0,1,2])
+    app._jump_to(2)
+    app.line_fields["y"].set(".42")
+    app.apply_line()
+    check("更改单行位置保留打点",resolved(1)["beats"]==[.56,.79] and resolved(1)["y"]==.42)
+    app.playhead=2.56
+    app.split_clip()
+    check("分割逐字歌词时按新句首重算拍点",len(app.segs)==4 and app.segs[1]["text"]=="光"
+          and "beats" not in app.segs[1]["params"] and app.segs[2]["text"]=="影音"
+          and app.segs[2]["params"]["beats"]==[.23])
+    app.undo()
+    invalid,errors=G.parse_lyrics("0.0 光影音 @副歌 @拍=0.7,0.3")
+    check("错误拍点有提示且不会出现在字幕中",len(errors)==1 and invalid[0]["text"]=="光影音"
+          and "beats" not in invalid[0]["params"])
+    final,_=G.parse_lyrics("1.0 光影 @副歌 @拍=3.2")
+    check("最后一句长拍点不会被默认句长截断",final[0]["dur"]>3.2)
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path=Path(folder)/"live.json"
+        app.preset_path=Path(folder)/"live_presets.json"
+        app.preset_name.set("主副歌")
+        app.save_preset()
+        expected=app.project_data()
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=str(path)):
+            app.save_project(True)
+        app.glow_strength.set("1")
+        app.live_buttons["主歌"].invoke()
+        app.cursor_width.set("1")
+        app.apply_preset()
+        check("预设同时恢复主副歌",app.project_data()==expected)
+        app.apply_collection("夏日")
+        with patch.object(G.filedialog,"askopenfilename",return_value=str(path)), \
+             patch.object(G.messagebox,"askyesnocancel",return_value=False):
+            app.open_project()
+        check("工程重开还原两套参数和拍点",app.project_data()==expected and resolved(0)["cursor_width"]==.18
+              and resolved(1)["cut_fx"]=="冲击放大" and resolved(1)["beats"]==[.56,.79])
+        app._prepare_playback(960)
+        check("播放缓存使用两套设置",app._pv_segments[0]["params"]["color"]==(255,170,90)
+              and app._pv_segments[1]["params"]["glow_strength"]==.72)
+        result=G.render_job(dict(video="",segs=app.segs,w=640,h=360,fps=10,start=0,end=3,
+            style=app.style.get(),params=app.params(),font=app.font_path(),name="live",out_dir=folder,formats=["png"]))
+        matches=[]
+        for frame_no in (1,6,18,21,26,27,29):
+            t=(frame_no-1)/10
+            index=int(t>=2)
+            ref=render_one(app.segs[index]["text"],"M",resolved(index),640,360,t=t,t0=index*2.,dur=2.)
+            with Image.open(Path(result["png"])/f"sub_{frame_no:04d}.png") as img:
+                matches.append(ref.tobytes()==img.tobytes() and ink_of(img)>0)
+        check("自定义打字、退格和逐字打点导出与预览一致",all(matches))
 
 
 # ---------------------------------------------------------------- 主流程
@@ -1168,7 +1374,8 @@ def main():
               ("编辑与排版", lambda: verify_editor(app)),
               ("工作台", lambda: verify_studio(app)),
               ("手写工作台",lambda: verify_pen_studio(app)),
-              ("风格库",lambda: verify_gallery(app))]
+              ("风格库",lambda: verify_gallery(app)),
+              ("盗作 Live",lambda: verify_live_profiles(app))]
     timings = []
     try:
         for name, fn in stages:

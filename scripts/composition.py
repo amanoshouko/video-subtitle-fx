@@ -31,20 +31,26 @@ def layout(chars, text, advances, size, params, ctx):
     radians = math.radians(params.get("angle",-12)) if mode=="斜排" else 0.
     sine, cosine = math.sin(radians), math.cos(radians)
     free = mode=="自由"
+    typing = mode=="横排" and params.get("motion")=="打字"
     lines = []
     start = 0
     for line in text.split("\n"):
         end = start+len(line)
         n = 2 if free and len(line)>=4 and "\n" not in text else 1
-        if mode=="横排" and sum(advances[start:end])>width*1.32:
+        if typing:
+            # 保持舞台上的整行，缩小预览或改用 720p 时避免把两行拆成四行。
+            n = max(1,math.ceil(len(line)/18))
+        elif mode=="横排" and sum(advances[start:end])>width*1.32:
             n = min(4,len(line),math.ceil(sum(advances[start:end])/width))
         for j in range(n):
             lines.append(range(start+round(j*len(line)/n),start+round((j+1)*len(line)/n)))
         start = end
     line_height = max(c["size"] for c in chars)*params.get("leading",1.23)
+    # 主歌以最长行的左边缘为共同起点，留出末尾光标的空间。
+    inset = size*.14 if typing else 0.
     cells = []
     for line_no,indices in enumerate(lines):
-        x = -.5*sum(advances[i] for i in indices)
+        x = 0. if typing else -.5*sum(advances[i] for i in indices)
         y = (line_no-(len(lines)-1)/2)*line_height
         if free and len(lines)>1:
             x += ((line_no%2)-.5)*size*1.6
@@ -56,7 +62,7 @@ def layout(chars, text, advances, size, params, ctx):
             cells.append((cx*cosine-cy*sine, cy*cosine+cx*sine))
             x += advances[i]
     x0 = min(x-advances[i]/2 for i,(x,y) in enumerate(cells))
-    x1 = max(x+advances[i]/2 for i,(x,y) in enumerate(cells))
+    x1 = max(x+advances[i]/2 for i,(x,y) in enumerate(cells))+inset
     y0 = min(y-.7*chars[i]["size"] for i,(x,y) in enumerate(cells))
     y1 = max(y+.7*chars[i]["size"] for i,(x,y) in enumerate(cells))
     ratio = min(1.,width/max(1,x1-x0),limits[1]/max(1,y1-y0))

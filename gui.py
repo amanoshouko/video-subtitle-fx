@@ -45,6 +45,7 @@ import render as R  # noqa: E402  Ctx / STYLES / resolve_font
 from editor import EditorMixin, STYLE_KEYS
 import style_bank
 from studio import StudioMixin
+from make_shortcut import APP_ID, ICO
 
 FONT_DIR = os.path.join(SKILL, "assets", "fonts")
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -190,7 +191,12 @@ def grab_frame(video, t, out_png):
 RE_MMSS = re.compile(r"^\s*\[?\s*(\d{1,3})\s*:\s*(\d{1,2}(?:\.\d+)?)\s*\]?\s*(.*)$")
 RE_SEC_BR = re.compile(r"^\s*\[\s*(\d{1,4}(?:\.\d+)?)\s*\]\s*(.+)$")
 RE_SEC_PL = re.compile(r"^\s*(\d{1,4}(?:\.\d+)?)\s+(.+)$")
-RE_SUFFIX = re.compile(r"\s*@(?:([ABCD])|(x|y|size)=([^\s@]*))\s*$")
+RE_SUFFIX = re.compile(r"\s*@(?:([ABCD]|主歌|副歌)|(x|y|size|拍)=([^\s@]*))\s*$")
+RE_BEATS = re.compile(r"\s*@拍=[^\s@]*")
+
+
+def beat_suffix(offsets):
+    return " @拍="+",".join(f"{s:.3f}".rstrip("0").rstrip(".") for s in offsets) if offsets else ""
 
 
 def split_suffix(line):
@@ -202,6 +208,15 @@ def split_suffix(line):
         code, key, raw = m.groups()
         if code:
             style = style or code
+            continue
+        if key=="拍":
+            try:
+                beats=[round(float(part),3) for part in raw.split(",")]
+                if not all(math.isfinite(b) and a<b for a,b in zip([0.]+beats,beats)):
+                    raise ValueError
+                params.setdefault("beats",beats)
+            except (ValueError,OverflowError):
+                errors.append(f"@拍={raw} 无效（请填递增的相对秒数，如 @拍=0.25,0.6）")
             continue
         try:
             value = int(raw) if key == "size" else float(raw)
@@ -250,8 +265,8 @@ def scan_lyric_lines(text):
 
 
 def parse_lyrics(text, overlap=0.12, default_dur=2.8,
-                 min_dur=0.4, max_dur=14.0, offset=0.):
-    """一行一句。认得  [00:12.40] 词 / 00:12.40 词 / 12.4 词，行尾可加 @A~@D。
+                 min_dur=0.4, max_dur=14.0, offset=0., live=False):
+    """一行一句。认得  [00:12.40] 词 / 00:12.40 词 / 12.4 词，行尾可加 @A~@D、@主歌、@副歌。
 
     没写时间的行会在 errors 里点名，可以用界面里的点拍器补。
     返回 (segments, errors)。segments 里每项 {t0, dur, text, style}。
@@ -271,7 +286,15 @@ def parse_lyrics(text, overlap=0.12, default_dur=2.8,
             dur = rows[i + 1][0] - t0 + overlap
         else:
             dur = default_dur
+            if params.get("beats"):
+                dur=max(dur,params["beats"][-1]+min_dur)
         dur = max(min_dur, min(dur, max_dur))
+        # 单字打点允许短于普通字幕的最短句长，换句时不能叠两个字或两个光标。
+        if i+1<len(rows):
+            next_t,_,next_style,_,_=rows[i+1]
+            if (style in style_bank.LIVE_CARDS or next_style in style_bank.LIVE_CARDS
+                    or (live and (not style or not next_style))):
+                dur=min(dur,max(.001,next_t-t0))
         body = body.replace("\\n", "\n")
         segs.append({"t0": round(t0 + offset, 3), "dur": round(dur, 3), "params":params,
                      "text": body, "style": style, "_line": no})
@@ -324,30 +347,41 @@ def mci_query(cmd):
 
 # --------------------------------------------------------------- 出片
 @lru_cache(maxsize=512)
-def _font_text(text, path, kana):
+def _font_text(text, path, kana, moonlight=False):
     """一次分词同时服务于预览、出片检查和导出，工程始终保存原文。"""
     import kana_fallback
-    value, report = kana_fallback.convert(text,path) if kana else (text, [])
+    extra = R.moonlight.has_glyph if moonlight else None
+    value, report = kana_fallback.convert(text,path,extra) if kana else (text, [])
     changed = tuple(f"{r['orig']}→{r['kana']}" for r in report if r["kana"])
-    missing = "".join(kana_fallback.coverage(path,value)[1])
+    missing = "".join(kana_fallback.coverage(path,value,extra)[1])
     return value, changed, missing
 
 
 def prepare_segment(seg, style, params, scale=1., kana=False, source=None):
     """静帧、播放、导出共用同一条参数路径，先覆盖单句，再按预览缩放。"""
-    p = {**params, **seg.get("params", {})}
     resolved_style = seg.get("style") or style
+    if resolved_style in style_bank.LIVE_CARDS:
+        saved=params.get("_live_profiles",{}).get(resolved_style)
+        params=saved or style_bank.live_params(resolved_style,sys.modules[__name__])
+        kana=params.get("_kana",kana)
+        resolved_style="M"
+    p = {**params, **seg.get("params", {})}
+    p.pop("_live_profiles",None)
+    p.pop("_kana",None)
     if resolved_style in ("A","B","C"):
         p.pop("angle",None)
     if resolved_style=="D" and style=="M":
         p.pop("motion",None)
+        if p.get("out_motion")=="退格":
+            p["out_motion"]="淡出"
     if "size" in p and scale != 1:
         if source and (p.get("vertical") or resolved_style in ("D","M")):
             p["_source_geometry"] = (*source,p["size"])
-        p["size"] = max(1, round(p["size"] * scale))
+        if p.get("motion")!="大字" or resolved_style!="M":
+            p["size"] = max(1, round(p["size"] * scale))
     result = dict(seg, style=resolved_style, params=p)
     if resolved_style in ("D","M") and p.get("font"):
-        value, changed, missing = _font_text(seg["text"],p["font"],kana)
+        value, changed, missing = _font_text(seg["text"],p["font"],kana,p.get("moonlight",False))
         result.update(text=value, readings=changed, missing=missing)
     return result
 
@@ -775,6 +809,9 @@ SAMPLE = """# 一行一句，时间在前。三种写法都认：
 
 class App(StudioMixin, EditorMixin, tk.Tk):
     def __init__(self, quiet=False):
+        if os.name=="nt":
+            # 在创建首个窗口前独立分组，避免任务栏沿用 pythonw 的图标。
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         super().__init__()
         if quiet:
             self.withdraw()
@@ -897,6 +934,18 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.after(100, self._beat_tick)
 
     # ---------------- 布局
+    def _load_app_icon(self):
+        try:
+            with Image.open(ICO) as image:
+                # Tk 的 default 只设置窗口类，主窗口要另设一次才能响应 WM_GETICON。
+                photos=[ImageTk.PhotoImage(image.ico.getimage((size,size)),master=self)
+                        for size in (32,16,20,24,40,48,64,96,128,256)]
+                self.iconphoto(True,*photos)
+                self.iconphoto(False,*photos)
+                return ImageTk.PhotoImage(image.ico.getimage((30,30)),master=self)
+        except (OSError,AttributeError,ValueError,tk.TclError):
+            return None
+
     def _build_ui(self):
         self.build_studio(sys.modules[__name__])
 
@@ -1010,7 +1059,16 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         else:
             self.beat_start()
 
-    def beat_start(self):
+    def beat_current_chorus(self):
+        if self.beat_mode:
+            return
+        if not self.show_beat.get():
+            self._toggle_beat()
+        self.beat_start(self._line)
+        if self.beat_mode:
+            self.beat_play_here()
+
+    def beat_start(self,only_line=None):
         if self._pv_playing:
             self.preview_stop()
         v = self.video.get()
@@ -1021,10 +1079,24 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             messagebox.showerror("用不了", "拿不到 winmm，点拍不可用；手写时间仍可正常出片")
             return
         rows = scan_lyric_lines(self.lyric.get("1.0", "end"))
+        if only_line is not None:
+            rows=[r for r in rows if r["line"]==only_line]
         if not rows:
             messagebox.showwarning("没歌词", "文本框里没有可用的歌词行")
             return
+        params=self.params()
+        for r in rows:
+            segment=prepare_segment(r,self.style.get(),params,kana=self.kana.get())
+            p=segment["params"]
+            if segment["style"]=="M" and p.get("motion")=="大字" and p.get("cut_mode")=="逐字打点":
+                r["letters"]="".join(segment["text"].replace("\\n","").split())
+                r["taps"]=[]
+        if only_line is not None and not rows[0].get("letters"):
+            self.status.set("请先选择需要逐字打点的副歌行")
+            return
         todo = [i for i, r in enumerate(rows) if r["t0"] is None]
+        if only_line is not None:
+            todo=[0]
         if not todo:
             if not messagebox.askyesno("都有时间了",
                                        "每一句都已经有时间了。\n点拍会从头覆盖，确定？"):
@@ -1083,7 +1155,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.btn_play.configure(text="▶ 播放")
         self.lyric.tag_remove("b_fixed", "1.0", "end")
         self.lyric.tag_remove("b_cur", "1.0", "end")
-        self.beat_txt.set(f"点拍结束，填了 {len(self.beat_filled)} 句" if was
+        self.beat_txt.set(f"点拍结束，记录了 {len(self.beat_filled)} 个时间点" if was
                           else "先选视频，再点「开始点拍」")
         self.commit_edit()
         self.redraw_editor()
@@ -1101,14 +1173,24 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         t = max(0.0, self.audio_pos() / 1000.0 - lead)
         r = self.beat_rows[self.beat_ptr]
         old = self.lyric.get(f"{r['line']}.0", f"{r['line']}.end")
+        taps=r.get("taps",[])
+        t=round(t,2)
+        if taps and t<=taps[-1]:
+            self.beat_txt.set("下一字的时间必须晚于上一字，可用 Backspace 重打")
+            return
         self.beat_filled.append((r["line"], old, r["t0"]))
-        self.set_line_time(r["line"], t, r["text"], r["suffix"])
-        r["t0"] = round(t, 3)
+        suffix=r["suffix"]
+        if r.get("letters"):
+            taps.append(t)
+            suffix=RE_BEATS.sub("",suffix)+beat_suffix([v-taps[0] for v in taps[1:]])
+        r["t0"]=taps[0] if taps else t
+        self.set_line_time(r["line"],r["t0"],r["text"],suffix)
         self.last_tap = t
-        self.beat_ptr += 1
-        while (getattr(self,"skip_timed",False) and self.beat_ptr < len(self.beat_rows)
-               and self.beat_rows[self.beat_ptr]["t0"] is not None):
+        if len(taps)>=len(r.get("letters","")):
             self.beat_ptr += 1
+            while (getattr(self,"skip_timed",False) and self.beat_ptr < len(self.beat_rows)
+                   and self.beat_rows[self.beat_ptr]["t0"] is not None):
+                self.beat_ptr += 1
         self._paint_beat()
         self._beat_hint()
 
@@ -1120,6 +1202,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         for r in self.beat_rows:
             if r["line"] == line_no:
                 r["t0"] = old_t0
+                if r.get("taps"):
+                    r["taps"].pop()
                 break
         self.beat_ptr = next((i for i, r in enumerate(self.beat_rows)
                               if r["line"] == line_no), 0)
@@ -1160,6 +1244,11 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.beat_txt.set("全部定完了 · 按 Esc 或点「结束点拍」")
             return
         r = self.beat_rows[self.beat_ptr]
+        if r.get("letters"):
+            j=len(r["taps"])
+            self.beat_txt.set(f"第 {r['line']} 行 · {j+1}/{len(r['letters'])} 字  「{r['letters'][j]}」"
+                              "    空格打点 · Backspace 退一字 · Esc 结束")
+            return
         self.beat_txt.set(
             f"第 {self.beat_ptr + 1}/{len(self.beat_rows)} 句  「{r['text'][:26]}」"
             "    —— 空格定这一句 · Backspace 退一句 · Esc 结束")
@@ -1390,8 +1479,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         except ValueError:
             offset = 0.
             self.offset_error = True
-        segs, errs = parse_lyrics(txt, overlap=ov, offset=offset)
-        self.param_errors = [e for e in errs if " 无效（字号" in e]
+        live=self.style.get()=="M" and self.motion.get() in style_bank.LIVE_MOTIONS
+        segs, errs = parse_lyrics(txt, overlap=ov, offset=offset, live=live)
+        self.param_errors = [e for e in errs if " 无效（" in e]
         if self.offset_error:
             errs.insert(0,"整体偏移必须是秒数")
         self.lyric_errors = errs
@@ -1411,6 +1501,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.log("\n".join(errs))
         self.cur_idx = max(0,min(self.cur_idx,len(segs)-1)) if segs else -1
         if self._pv_playing:
+            self._prepare_playback(self._pv_size[0])
             self._loop_range=self.loop_bounds()
         self._tl_redraw()
 
@@ -1424,7 +1515,22 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         return state
 
     def params(self):
-        return style_bank.render_params(self.style_state(),self.api)
+        state=self.style_state()
+        params=style_bank.render_params(state,self.api)
+        profiles=self.live_profiles(state)
+        if profiles:
+            params["_live_profiles"]={section:dict(style_bank.render_params(profile,self.api),
+                                                     _kana=profile["kana"])
+                                      for section,profile in profiles.items()}
+        return params
+
+    def _prepare_playback(self,width):
+        params=self.params()
+        source=(self.info["w"],self.info["h"])
+        scale=width/max(1,source[0])
+        self._pv_segments=[prepare_segment(s,self.style.get(),params,scale,self.kana.get(),source)
+                           for s in self.segs]
+        self._pv_starts=[s["t0"] for s in self._pv_segments]
 
     def _on_resize(self, _e=None):
         if self._prev_job:
@@ -1564,15 +1670,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._pv_size = (W, H)
         self._pv_ctx = R.Ctx(W, H, self.info["fps"], R.resolve_font(self.font_path()))
         # 预览期间参数不变时，字幕解析和字体替换只做一次。
-        pv_params = self.params()
-        scale = W / max(1, self.info["w"])
-        self._pv_segments = [
-            prepare_segment(s, self.style.get(), pv_params, scale, self.kana.get(),
-                            (self.info["w"], self.info["h"]))
-            for s in self.segs
-        ]
-        self._pv_segments.sort(key=lambda s: s["t0"])
-        self._pv_starts = [s["t0"] for s in self._pv_segments]
+        self._prepare_playback(W)
         self._pv_ptr = bisect.bisect_right(self._pv_starts, from_t)
         fps = max(1.0, self.info["fps"])
         self._pv_bytes = W * H * 3
@@ -1756,12 +1854,20 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.cur_idx=max(0,min(len(self.segs)-1,self.cur_idx))
             seg=self.segs[self.cur_idx]
             if t is None:
-                enter=self.params()["enter_dur"] if (seg.get("style") or self.style.get()) in ("D","M") else 1.25
-                t=seg["t0"]+min(max(1.25,enter+.04),.84*seg["dur"])
+                current=prepare_segment(seg,self.style.get(),self.params())
+                p=current["params"]
+                enter=p["enter_dur"] if current["style"] in ("D","M") else 1.25
+                if current["style"]=="M" and p.get("motion")=="打字":
+                    t=seg["t0"]+R.typing_times(seg["dur"],p)[0]
+                else:
+                    t=seg["t0"]+min(max(1.25,enter+.04),.84*seg["dur"])
                 if self.cur_idx+1<len(self.segs):
                     t=min(t,self.segs[self.cur_idx+1]["t0"]-.01)
             style=seg.get("style") or self.style.get()
             desc="手写" if style=="D" else (self.collection.get() or "自定义") if style=="M" else "旧样式 "+style
+            desc=style_bank.LIVE_CARDS.get(style,desc)
+            if style=="D" and self.collection.get()=="月光 Live":
+                desc="月光 Live"
             self.status.set(f"第 {self.cur_idx+1} / {len(self.segs)} 句    ·    {desc}    ·    {seg['dur']:.2f} 秒")
         if not self.font_path():
             self.status.set("缺少字体文件 · "+self.font_label.get()+"    请补回或手动选择字体")
