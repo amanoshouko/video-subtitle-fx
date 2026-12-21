@@ -83,7 +83,7 @@ python scripts/build.py --png frames --video input.mp4 --out out --name mysong
 ## 自检
 
 ```bash
-python selftest.py          # 验收（当前 100+ 项），改完代码必跑
+python selftest.py          # 验收（当前 219 项），改完代码必跑
 python gui.py --smoke       # 只测能不能建窗口
 python gui.py --selftest    # 跑一遍完整出片管线
 ```
@@ -107,8 +107,10 @@ scripts/
   kana_fallback.py 字体缺汉字 → 按读音转假名
   trace.py        手写照片 → 透明 PNG
   composition.py  合成工具
+  moonlight.py    月光 Live 手写字库
 assets/
   kanjivg.json.gz 6697 字笔顺数据
+  moonlight.npz   月光 Live 字形数据
   fonts/          字体（不进仓库）
 SKILL.md          完整技术文档（44KB，参数 / 坑 / 实测数据）
 HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
@@ -118,7 +120,8 @@ HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
 
 `assets/fonts/` 里的字体多数来自公开来源（しょかき、衡山毛筆、Yomogi、Klee One、Noto、
 霞鹜文楷、WDXL Lubrifont 等），随字体附有 `*-OFL.txt` 授权文本时请一并保留。
-字体在仓库里打包为 `assets/fonts.zip`；`cloud_setup.sh` 会解压到 `assets/fonts/`。
+字体包 `fonts.zip` 作为 [v0.1.0 Release 附件](https://github.com/amanoshouko/video-subtitle-fx/releases/download/v0.1.0/fonts.zip) 提供，
+解压到 `assets/fonts/` 即可；`cloud_setup.sh` 会自动下载并解压。
 
 云端跑法见 [CLOUD.md](CLOUD.md)。
 
@@ -127,3 +130,8 @@ HANDOVER_给Codex.md  交接文档（代码地图 / 约定）
 - `SKILL.md` —— 完整技术文档（风格、参数、字体覆盖率、踩过的坑）
 - `HANDOVER_给Codex.md` —— 给接手开发者的交接文档
 - `使用说明.txt` —— 给最终用户的操作说明
+
+## 许可
+
+代码以 [MIT License](LICENSE) 发布。`assets/fonts/` 中的字体各自遵循其附带授权（多数为 SIL OFL），
+请一并保留 `*-OFL.txt` 授权文本。

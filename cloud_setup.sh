@@ -12,6 +12,7 @@ fi
 # Python 依赖
 pip install -q -r requirements.txt
 
-# 字体：assets/fonts.zip -> assets/fonts/（22 个字体 + OFL 授权文本）
-python3 -c "import zipfile; zipfile.ZipFile('assets/fonts.zip').extractall('.')"
+# 字体：Release 附件 fonts.zip -> assets/fonts/（22 个字体 + OFL 授权文本）
+curl -fsSL -o /tmp/fonts.zip https://github.com/amanoshouko/video-subtitle-fx/releases/download/v0.1.0/fonts.zip
+python3 -c "import zipfile; zipfile.ZipFile('/tmp/fonts.zip').extractall('.')"
 

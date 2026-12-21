@@ -2,6 +2,7 @@
 python/
 ffmpeg.exe
 assets/fonts/
+assets/fonts.zip
 
 # ==== 本地生成物 / 测试样张 ====
 验收样张/
