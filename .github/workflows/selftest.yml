@@ -1,0 +1,39 @@
+name: Subtitle self-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install FFmpeg
+        run: |
+          choco install ffmpeg --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ffmpeg = Get-ChildItem -Path "$env:ChocolateyInstall/lib/ffmpeg/tools" -Filter ffmpeg.exe -Recurse -File | Select-Object -First 1
+          if (!$ffmpeg) { throw 'FFmpeg binary not found' }
+          Copy-Item -LiteralPath $ffmpeg.FullName -Destination .
+      - name: Download release fonts
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'fonts.zip'
+          curl.exe --fail --location --retry 3 --output $archive https://github.com/amanoshouko/video-subtitle-fx/releases/download/v0.1.0/fonts.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $archive -DestinationPath .
+      - name: Run self-test
+        run: python selftest.py

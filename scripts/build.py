@@ -72,7 +72,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--png", default="frames")
     ap.add_argument("--video", default=None, help="原始素材，用于生成预览；省略则只出透明层")
-    ap.add_argument("--offset", type=float, default=0.0, help="帧序列对应视频的第几秒")
+    ap.add_argument("--offset", type=float, default=0.0, help="帧序列对应视频的起始秒，也是正偏移时预览的取片位置")
     ap.add_argument("--fps", type=float, default=25)
     ap.add_argument("--out", default="out")
     ap.add_argument("--name", default="subs")
@@ -111,20 +111,24 @@ def main():
          "-vendor", "apl0", layer])
     print(f"→ {layer}")
 
-    # 2) 预览：把层叠回素材，方便肉眼验收
-    #    必须用 -t 硬卡时长：overlay 默认会在字幕层结束后继续透传背景，
-    #    不加 -t 的话渲染 12~30 秒的片段会得到整条视频，前面一大段没有字幕。
+    # 2) 预览从对应的素材位置开始，输出长度沿用帧序列的时长。
     if args.video:
         dur = len(files) / float(args.fps)
         preview = os.path.join(args.out, f"{args.name}_preview.mp4")
-        run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-             "-i", args.video,
-             "-itsoffset", str(args.offset), "-framerate", str(args.fps),
+        inputs = []
+        if args.offset > 0:
+            inputs += ["-ss", str(args.offset)]
+        inputs += ["-i", args.video]
+        if args.offset < 0:
+            inputs += ["-itsoffset", str(args.offset)]
+        run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *inputs,
+             "-framerate", str(args.fps),
              "-start_number", "1", "-i", os.path.join(args.png, "sub_%04d.png"),
              "-filter_complex", "[0:v][1:v]overlay=0:0",
              "-t", f"{dur:.4f}",
              "-c:v", "libx264", "-crf", str(args.crf), "-pix_fmt", "yuv420p",
-             "-c:a", "copy", preview])
+             # 正偏移时一起解码并裁切音轨，避免保留 seek 前的音频包。
+             "-c:a", "aac" if args.offset > 0 else "copy", preview])
         print(f"→ {preview}")
 
     # 3) 可选：VP9 alpha / 原始 PNG
