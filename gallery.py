@@ -31,6 +31,25 @@ def sample(app,name):
     return seg
 
 
+def preset_sample(app,preset,text=None):
+    """按已保存的参数为预设绘制样张。"""
+    width,height = 288,162
+    params = style_bank.render_params(preset,app.api)
+    source = app.info["w"],app.info["h"]
+    quote = (text or "光の行方").replace("\\n","\n")[:28]
+    segment = dict(text=quote,style=preset["style"],t0=0.,dur=4.)
+    resolved = app.api.prepare_segment(segment,preset["style"],params,width/max(1,source[0]),
+                                       preset["kana"],source)
+    font = app.api.R.resolve_font(params.get("font"))
+    context = app.api.R.Ctx(width,height,25,font)
+    t = .55 if params.get("motion")=="大字" else min(2.75,max(.7,params["enter_dur"]+.15))
+    if params.get("motion")=="打字":
+        t = app.api.R.typing_times(segment["dur"],params)[0]+.1
+    image = Image.new("RGBA",(width,height))
+    app.api.R.draw_segment(image,t,resolved,context)
+    return image
+
+
 class Gallery(tk.Toplevel):
     def __init__(self,app,lines=None):
         super().__init__(app)
@@ -52,8 +71,10 @@ class Gallery(tk.Toplevel):
         top=tk.Frame(self,bg=P.BG)
         top.pack(fill="x",padx=21,pady=(16,12))
         tk.Label(top,text="风格库",font=("Microsoft YaHei UI",-21,"bold"),bg=P.BG,fg=P.FG).pack(side="left")
-        tk.Label(top,text="悬停预览动画   ·   单击套用   ·   Ctrl+Z 撤销",font=("Microsoft YaHei UI",-13),
-                 bg=P.BG,fg=P.FG_DIM).pack(side="right")
+        tk.Button(top,text="我的预设",command=self.show_presets,bg=P.CARD_HI,fg=P.FG,
+                  activebackground=P.ACCENT_D,activeforeground=P.FG,relief="flat",padx=12).pack(side="right")
+        tk.Label(top,text="悬停预览动画 · 单击套用",font=("Microsoft YaHei UI",-13),
+                 bg=P.BG,fg=P.FG_DIM).pack(side="right",padx=10)
         grid=tk.Frame(self,bg=P.BG)
         grid.pack(padx=16)
         for i,name in enumerate([*app.api.PENS,*list(style_bank.CARDS)[1:]]):
@@ -66,6 +87,8 @@ class Gallery(tk.Toplevel):
         y=app.winfo_rooty()+(app.winfo_height()-self.winfo_reqheight())//2
         self.geometry(f"+{x}+{y}")
         self.deiconify()
+        if lines is not None:
+            self.grab_set()
 
     def make_card(self,parent,index,name):
         api=self.app.api
@@ -140,6 +163,10 @@ class Gallery(tk.Toplevel):
         else:
             self.app.apply_cue_style(card=name,lines=self.lines)
         self.destroy()
+
+    def show_presets(self):
+        self.destroy()
+        self.app.manage_style_presets(self.lines)
 
     def destroy(self):
         self.stop()

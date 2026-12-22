@@ -1494,7 +1494,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             item = data.get(str(r["line"]),{})
             if "duration" in item:
                 r["duration"] = item["duration"]
-            if item.get("card") or item.get("fields"):
+            if style_bank.card_name(item) or item.get("fields"):
                 state = self.cue_style(r,item,base,profiles)
                 r.update(visual=style_bank.render_params(state,self.api),
                          visual_style=state["style"],visual_kana=state["kana"])

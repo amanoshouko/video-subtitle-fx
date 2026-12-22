@@ -130,7 +130,7 @@ class EditorMixin:
             base = self.style_state()
         if profiles is None:
             profiles = self.live_profiles(base)
-        card = data.get("card")
+        card = style_bank.card_name(data)
         legacy = row.get("style")
         section = style_bank.LIVE_SECTIONS.get(card) if card else legacy if legacy in style_bank.LIVE_CARDS else None
         result = dict(base)
@@ -148,7 +148,8 @@ class EditorMixin:
         result.update(data.get("fields",{}))
         return result
 
-    def apply_cue_style(self, card=None, fields=None, *, reset=False, reset_key=None, lock=False, lines=None):
+    def apply_cue_style(self, card=None, fields=None, *, reset=False, reset_key=None, lock=False,
+                        lines=None, per_line=None, preset_name=None):
         if self.beat_mode:
             return
         lines = self.selected_lines if lines is None else set(lines)
@@ -162,16 +163,19 @@ class EditorMixin:
             key = str(r["line"])
             item = deepcopy(data.get(key, {}))
             if card is not None:
-                old_card = item.get("card", "")
+                item.pop("preset_name",None)
+                old_card = style_bank.card_name(item) or ""
                 saved = item.setdefault("variants", {})
                 old_fields = item.pop("fields", {})
-                saved[old_card] = old_fields
+                saved[style_bank.CARD_IDS.get(old_card,old_card)] = old_fields
                 kept = {k:v for k,v in old_fields.items() if k in ("pos_x","pos_y")}
-                kept.update(saved.get(card, {}))
+                kept.update(saved.get(style_bank.CARD_IDS.get(card,card),saved.get(card,{})))
                 if card:
                     item["card"] = card
+                    item["card_id"] = style_bank.CARD_IDS[card]
                 else:
                     item.pop("card",None)
+                    item.pop("card_id",None)
                     if r["style"]:
                         line = r["line"]
                         raw = self.lyric.get(f"{line}.0",f"{line}.end")
@@ -183,6 +187,7 @@ class EditorMixin:
             if reset:
                 item.pop("fields",None)
                 item.pop("variants",None)
+                item.pop("preset_name",None)
             if reset_key and "fields" in item:
                 item["fields"].pop(reset_key,None)
                 if not item["fields"]:
@@ -192,6 +197,13 @@ class EditorMixin:
                 item["fields"] = {k:state[k] for k in STYLE_KEYS+("ink","accent") if k!="overlap"}
             if fields:
                 item.setdefault("fields",{}).update(fields)
+            if per_line and r["line"] in per_line:
+                item.setdefault("fields",{}).update(per_line[r["line"]])
+            if preset_name is not None:
+                if preset_name:
+                    item["preset_name"] = preset_name
+                else:
+                    item.pop("preset_name",None)
             if item:
                 data[key] = item
             else:
@@ -200,9 +212,36 @@ class EditorMixin:
         self.commit_edit()
         self.redraw_editor()
 
-    def apply_cue_preset(self, preset):
+    def apply_cue_preset(self, preset, *, name=None, lines=None):
         fields = {k:preset[k] for k in STYLE_KEYS+("ink","accent") if k!="overlap"}
-        self.apply_cue_style(fields=fields)
+        self.apply_cue_style(fields=fields,lines=lines,preset_name=name or "")
+
+    def selected_cue_fields(self, style, groups, lines):
+        rows = self.api.scan_lyric_lines(self.lyric.get("1.0","end-1c"))
+        changes, skipped = {}, {}
+        base = self.style_state()
+        profiles = self.live_profiles(base)
+        data = self.cue_data()
+        for row in rows:
+            line = row["line"]
+            if line not in lines:
+                continue
+            current = self.cue_style(row,data.get(str(line),{}),base,profiles)
+            fields, unavailable = style_bank.selected_style_fields(style,current,groups)
+            if unavailable:
+                skipped[line] = unavailable
+            changed = {k:v for k,v in fields.items() if v!=current[k]}
+            if changed:
+                changes[line] = changed
+        return changes,skipped
+
+    def apply_cue_components(self, style, groups, lines):
+        changes,skipped = self.selected_cue_fields(style,groups,lines)
+        if changes:
+            self.apply_cue_style(per_line=changes,lines=changes.keys())
+        self.status.set(f"已更新 {len(changes)} 句" +
+                        (f"，{len(skipped)} 句有不适用的参数" if skipped else ""))
+        return changes,skipped
 
     def copy_cue_style(self):
         self.cue_panel.flush()
@@ -215,6 +254,27 @@ class EditorMixin:
     def paste_cue_style(self):
         if getattr(self,"_copied_cue_style",None):
             self.apply_cue_preset(self._copied_cue_style)
+
+    def paste_cue_style_parts(self, style=None, lines=None):
+        from style_presets import StylePartsDialog
+        self.cue_panel.flush()
+        if not self.beat_mode:
+            selected = tuple(self.selected_lines) if lines is None else tuple(lines)
+            source = getattr(self,"_copied_cue_style",None) if style is None else style
+            if selected and source:
+                return StylePartsDialog(self,source,selected)
+
+    def manage_style_presets(self, lines=None):
+        from style_presets import StylePresetDialog
+        if self.beat_mode:
+            return
+        self.cue_panel.flush()
+        try:
+            presets = self.read_presets()
+        except (OSError,ValueError,TypeError) as error:
+            messagebox.showerror("预设未载入",str(error),parent=self)
+            return
+        return StylePresetDialog(self,presets,lines)
 
     def edit_shared_profile(self, section, fields):
         if self.beat_mode:
@@ -510,8 +570,10 @@ class EditorMixin:
         for line, item in cues.items():
             if not line.isdecimal() or not 1 <= int(line) <= count or not isinstance(item,dict):
                 raise ValueError("本句设置没有对应歌词")
-            if "card" in item and item["card"] not in (*style_bank.CARDS,*self.api.PENS):
+            if ("card" in item or "card_id" in item) and style_bank.card_name(item) not in (*style_bank.CARDS,*self.api.PENS):
                 raise ValueError("未知的本句风格")
+            if "preset_name" in item and not isinstance(item["preset_name"],str):
+                raise ValueError("本句预设名称无效")
             if "duration" in item:
                 value = item["duration"]
                 if type(value) not in (int,float) or not math.isfinite(value) or value <= 0:
@@ -535,6 +597,24 @@ class EditorMixin:
             self.validate_profiles(p)
         return data
 
+    def write_presets(self, data):
+        write_json(self.preset_path,data)
+        self.preset_combo.configure(values=list(data))
+
+    def current_style_preset(self, lines=None):
+        if lines is None:
+            state = self.snapshot()
+            preset = {k:state["params"][k] for k in STYLE_KEYS+("ink","accent")}
+            if state["live_profiles"]:
+                preset["live_profiles"] = state["live_profiles"]
+            return preset
+        targets = set(lines)
+        rows = [r for r in self.api.scan_lyric_lines(self.lyric.get("1.0","end-1c")) if r["line"] in targets]
+        if len(rows)!=1:
+            return None
+        state = self.cue_style(rows[0])
+        return {k:state[k] for k in STYLE_KEYS+("ink","accent")}
+
     def save_preset(self):
         name = self.preset_name.get().strip()
         if not name:
@@ -545,13 +625,8 @@ class EditorMixin:
             data = self.read_presets()
             if name in data and not messagebox.askyesno("覆盖预设", f"更新「{name}」？"):
                 return
-            state = self.snapshot()
-            p = state["params"]
-            data[name] = {k:p[k] for k in STYLE_KEYS+("ink","accent")}
-            if state["live_profiles"]:
-                data[name]["live_profiles"]=state["live_profiles"]
-            write_json(self.preset_path, data)
-            self.preset_combo.configure(values=list(data))
+            data[name] = self.current_style_preset()
+            self.write_presets(data)
             self.status.set("已存预设 · "+name)
         except (ValueError,OSError,TypeError) as e:
             messagebox.showerror("预设未保存",str(e))
@@ -588,6 +663,11 @@ class EditorMixin:
             p = self.read_presets()[self.preset_name.get().strip()]
         except (ValueError,OSError,TypeError,KeyError) as e:
             messagebox.showerror("预设未载入",str(e))
+            return
+        self.apply_project_preset(p)
+
+    def apply_project_preset(self,p):
+        if self.beat_mode:
             return
         self.commit_edit()
         state = self.snapshot()

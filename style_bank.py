@@ -16,36 +16,118 @@ EXITS = ("淡出","墨散","切出","退格")
 LIVE_CARDS = {"主歌":"盗作 Live · 主歌", "副歌":"盗作 Live · 副歌"}
 LIVE_SECTIONS = {name:section for section,name in LIVE_CARDS.items()}
 TEXTURES = ("清墨","干笔","柔光","颗粒")
-# 标题、示例文案、说明、背景两端颜色、字体文件、覆盖参数
-CARDS = {
-    "手写": ("あの夏へ","行书  /  自然运笔","#283b46","#15222c","ShokakiSarari.ttf",
+
+# 选择性粘贴使用界面字段，沿用现有预设文件和工程参数。
+STYLE_GROUPS = {
+    "字体与字形": ("font_label","size","thickness","spacing","kana"),
+    "位置与排版": ("pos_x","pos_y","vertical","arrangement","angle","slant","leading","multiline"),
+    "颜色与边缘": ("ink","accent","opacity","edge","shade"),
+    "入场与退场": ("motion","out_motion","enter_dur","exit_dur","hold_time","cursor_width",
+                  "blink_hz","cut_mode","cut_interval","cut_fx","cut_duration"),
+    "笔迹与质感": ("texture","hand_style","write_on","natural","cross_join","write_dur",
+                  "glow_strength","glow_range"),
+}
+
+
+def is_moonlight(state):
+    return state["style"]=="D" and state.get("collection")=="月光 Live"
+
+
+def motion_choices(state):
+    if is_moonlight(state) or state["style"] not in ("D","M"):
+        return ()
+    return MOTIONS + (LIVE_MOTIONS if state["style"]=="M" else ())
+
+
+def exit_choices(state):
+    if state["style"] not in ("D","M"):
+        return ()
+    if state["motion"]=="大字":
+        return ("切出",)
+    return EXITS if state["motion"]=="打字" else EXITS[:-1]
+
+
+def selected_style_fields(source,target,groups):
+    """将模板字段合到目标的风格能力和字号单位中。"""
+    fields = {key:source[key] for name in groups for key in STYLE_GROUPS[name]}
+    skipped = set()
+
+    def omit(*keys):
+        for key in keys:
+            if key in fields:
+                del fields[key]
+                skipped.add(key)
+
+    if "motion" in fields:
+        motion = fields["motion"]
+        crosses_size_units = (motion=="大字")!=(target["motion"]=="大字")
+        if target["style"] not in ("D","M"):
+            omit(*STYLE_GROUPS["入场与退场"])
+        elif is_moonlight(target):
+            if is_moonlight(source):
+                omit("motion","out_motion")
+            else:
+                omit(*STYLE_GROUPS["入场与退场"])
+        elif motion not in motion_choices(target) or crosses_size_units and "size" not in fields:
+            omit(*STYLE_GROUPS["入场与退场"])
+    resulting = {**target,**fields}
+    motion = resulting["motion"]
+    if "out_motion" in fields and fields["out_motion"] not in exit_choices(resulting):
+        omit("out_motion")
+    if "motion" in fields and resulting["out_motion"] not in exit_choices(resulting):
+        fields["out_motion"] = "切出" if motion=="大字" else "淡出"
+    if (source["motion"]=="大字")!=(motion=="大字"):
+        omit("size")
+    if motion!="打字" or source["motion"]!="打字":
+        omit("hold_time","cursor_width","blink_hz")
+    if motion!="大字" or source["motion"]!="大字":
+        omit("cut_mode","cut_interval","cut_fx","cut_duration","glow_strength","glow_range")
+    if resulting["style"]!="D":
+        omit("hand_style","write_on","natural","cross_join")
+    if motion!="书写" or source["motion"]!="书写":
+        omit("write_dur")
+    if motion=="大字":
+        omit("vertical","arrangement","angle","slant","leading","multiline","spacing")
+    return fields,skipped
+# 固定标识、显示名、示例文案、说明、背景色、字体文件、覆盖参数。
+TEMPLATES = {
+    "handwriting": ("手写","あの夏へ","行书  /  自然运笔","#283b46","#15222c","ShokakiSarari.ttf",
              dict(style="D",motion="书写",enter_dur="1.8",spacing="1.5",slant="12",opacity="94")),
-    "月光 Live": ("君の目を見た","原迹逐笔","#0b1b25","#030a11","ShokakiSarari.ttf",
+    "moonlight-live": ("月光 Live","君の目を見た","原迹逐笔","#0b1b25","#030a11","ShokakiSarari.ttf",
              dict(style="D",motion="书写",enter_dur="1.55",spacing="0",slant="0",
                   thickness="细",hand_style="月光",ink=[246,249,255],exit_dur="0.24")),
-    LIVE_CARDS["主歌"]: ("君は映画を\nずっと観ている","打字 / 退格","#493a9a","#140f44","NotoSansSC-VF.ttf",
+    "plagiarism-verse": (LIVE_CARDS["主歌"],"君は映画を\nずっと観ている","打字 / 退格","#493a9a","#140f44","NotoSansSC-VF.ttf",
              dict(motion="打字",out_motion="退格",enter_dur="2.2",exit_dur="0.55",
                   pos_x="0.5",pos_y="0.5",size="96",spacing="33",leading="168",
                   texture="柔光",ink=[255,249,251])),
-    LIVE_CARDS["副歌"]: ("偽感","单字切换","#188375","#043337","NotoSansSC-VF.ttf",
+    "plagiarism-chorus": (LIVE_CARDS["副歌"],"偽感","单字切换","#188375","#043337","NotoSansSC-VF.ttf",
              dict(motion="大字",out_motion="切出",enter_dur="0",exit_dur="0",
                   pos_x="0.5",pos_y="0.5",size="72",thickness="细",texture="柔光")),
-    "电影": ("光の行方","宋体  /  柔影淡入","#503b35","#16151a",None,
+    "cinema": ("电影","光の行方","宋体  /  柔影淡入","#503b35","#16151a",None,
              dict(thickness="细",spacing="21",edge="柔影",enter_dur="0.85",exit_dur="0.55",ink=[255,240,215])),
-    "极简": ("夏の余白","细字  /  竖排逐字","#405e65","#1a3037","NotoSansSC-VF.ttf",
+    "minimal": ("极简","夏の余白","细字  /  竖排逐字","#405e65","#1a3037","NotoSansSC-VF.ttf",
              dict(vertical=True,thickness="很细",motion="逐字",spacing="13",enter_dur="1.15")),
-    "设计排版": ("呼吸\nの跡","错落层次  /  滑入","#49334b","#25192e",None,
+    "layout": ("设计排版","呼吸\nの跡","错落层次  /  滑入","#49334b","#25192e",None,
               dict(arrangement="自由",motion="滑入",thickness="粗",spacing="8",leading="130",
                    accent=[255,185,95],enter_dur="0.65")),
-    "动态文字": ("鳴り響け","斜排  /  逐字弹入","#543043","#201e31","NotoSansSC-VF.ttf",
+    "animated-type": ("动态文字","鳴り響け","斜排  /  逐字弹入","#543043","#201e31","NotoSansSC-VF.ttf",
              dict(arrangement="斜排",angle="-13",motion="弹入",thickness="正常",slant="12",spacing="6",
                   ink=[255,217,112],enter_dur="0.75",exit_dur="0.15")),
-    "氛围": ("星の海","光尘聚字  /  墨散","#233660","#101530","LXGWWenKai-Regular.ttf",
+    "atmosphere": ("氛围","星の海","光尘聚字  /  墨散","#233660","#101530","LXGWWenKai-Regular.ttf",
              dict(motion="光尘",texture="柔光",out_motion="墨散",spacing="15",ink=[192,231,255],
                   enter_dur="1.35",exit_dur="0.85")),
-    "常规字幕": ("明日の話","清晰描边  /  静态","#43514b","#212825","NotoSansSC-VF.ttf",
+    "standard": ("常规字幕","明日の話","清晰描边  /  静态","#43514b","#212825","NotoSansSC-VF.ttf",
               dict(motion="静态",thickness="正常",edge="描边",spacing="2",out_motion="切出")),
 }
+
+CARDS = {name:tuple(details) for name,*details in TEMPLATES.values()}
+CARD_NAMES = {code:entry[0] for code,entry in TEMPLATES.items()}
+CARD_NAMES.update({"pen-diary":"日记","pen-summer":"夏日","pen-emotion":"情绪"})
+CARD_IDS = {name:code for code,name in CARD_NAMES.items()}
+
+
+def card_name(entry):
+    return CARD_NAMES.get(entry.get("card_id"),entry.get("card"))
 
 
 def patch(name,api):

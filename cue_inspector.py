@@ -1,7 +1,7 @@
 """当前字幕及多选字幕的属性面板。"""
 import math
 import tkinter as tk
-from tkinter import colorchooser, simpledialog, ttk
+from tkinter import colorchooser, ttk
 
 import style_bank
 
@@ -63,14 +63,15 @@ class CueInspector(ttk.Frame):
         self.card = ttk.Combobox(bar,state="readonly",values=("跟随全局",*app.api.PENS,*style_bank.CARDS))
         self.card.pack(side="left",fill="x",expand=True)
         self.card.bind("<<ComboboxSelected>>",self.choose)
-        ttk.Button(bar,text="风格库",command=lambda:app.show_gallery(self.lines)).pack(side="right")
+        self.gallery = ttk.Button(bar,text="风格库",command=lambda:app.show_gallery(self.lines))
+        self.gallery.pack(side="right")
         bar = ttk.Frame(self)
         bar.pack(fill="x",pady=(0,5))
         self.lock = ttk.Button(bar,text="设为独立",command=lambda:app.apply_cue_style(lock=True))
         self.lock.pack(side="left")
         self.reset = ttk.Button(bar,text="重置",command=lambda:app.apply_cue_style(reset=True))
         self.reset.pack(side="left")
-        self.presets = ttk.Button(bar,text="预设",command=self.preset_menu)
+        self.presets = ttk.Button(bar,text="我的预设",command=lambda:app.manage_style_presets(self.lines))
         self.presets.pack(side="left")
         self.share = ttk.Button(self,command=self.toggle_shared)
         self.share.pack(fill="x",pady=(0,4))
@@ -127,46 +128,6 @@ class CueInspector(ttk.Frame):
         menu.add_command(label="恢复该项的样式值",command=lambda:self.app.apply_cue_style(reset_key=key))
         menu.tk_popup(event.x_root,event.y_root)
 
-    def preset_menu(self):
-        if not self.lines:
-            return
-        self.flush()
-        menu = tk.Menu(self,tearoff=False)
-        if len(self.lines)==1:
-            menu.add_command(label="将本句保存为预设",command=self.save_preset)
-        try:
-            presets = self.app.read_presets()
-        except (OSError,ValueError,TypeError) as error:
-            self.app.status.set(f"读取预设失败 · {error}")
-            return
-        for name,preset in presets.items():
-            menu.add_command(label=name,command=lambda p=preset:self.app.apply_cue_preset(p))
-        menu.tk_popup(self.presets.winfo_rootx(),self.presets.winfo_rooty()+self.presets.winfo_height())
-
-    def save_preset(self):
-        from editor import STYLE_KEYS, write_json
-        name = simpledialog.askstring("本句预设","预设名称",parent=self)
-        if not name or not name.strip():
-            return
-        name = name.strip()
-        app = self.app
-        try:
-            presets = app.read_presets()
-            if name in presets:
-                app.status.set("这个预设名已存在，请使用其他名称")
-                return
-            rows = app.api.scan_lyric_lines(app.lyric.get("1.0","end-1c"))
-            selected = next((r for r in rows if r["line"] in self.lines),None)
-            if selected is None:
-                return
-            state = app.cue_style(selected)
-            presets[name] = {k:state[k] for k in STYLE_KEYS+("ink","accent")}
-            write_json(app.preset_path,presets)
-            app.preset_combo.configure(values=list(presets))
-            app.status.set(f"已保存预设 · {name}")
-        except (OSError,ValueError,TypeError) as error:
-            app.status.set(f"保存预设失败 · {error}")
-
     def write_fields(self, fields, lines=None):
         if self.shared:
             self.app.edit_shared_profile(self.shared,fields)
@@ -206,7 +167,15 @@ class CueInspector(ttk.Frame):
                 return
         elif key in SWITCHES:
             value = value=="开"
-        self.write_fields({key:value},lines)
+        fields = {key:value}
+        if key=="motion":
+            if (value=="大字")!=self.big:
+                fields["size"] = "72" if value=="大字" else "96"
+            if value=="大字":
+                fields["out_motion"] = "切出"
+            elif self.values["out_motion"].get()=="退格" and value!="打字":
+                fields["out_motion"] = "淡出"
+        self.write_fields(fields,lines)
 
     def color(self,key):
         value = self.values[key].get()
@@ -248,8 +217,13 @@ class CueInspector(ttk.Frame):
         else:
             self.title.configure(text=f"第 {rows[0]['line']} 行 · {rows[0]['text'][:24]}" if len(rows)==1
                                  else f"已选 {len(rows)} 句")
-            cards = {data.get(str(r["line"]),{}).get("card") or style_bank.LIVE_CARDS.get(r["style"],r["style"])
-                     or "跟随全局" for r in rows}
+            cards = set()
+            for r in rows:
+                entry = data.get(str(r["line"]),{})
+                if entry.get("preset_name"):
+                    cards.add("预设 · "+entry["preset_name"])
+                else:
+                    cards.add(style_bank.card_name(entry) or style_bank.LIVE_CARDS.get(r["style"],r["style"]) or "跟随全局")
             self.card.set(next(iter(cards)) if len(cards)==1 else "混合")
             states = [app.cue_style(r,data.get(str(r["line"]),{})) for r in rows]
         section = style_bank.LIVE_SECTIONS.get(self.card.get())
@@ -262,13 +236,19 @@ class CueInspector(ttk.Frame):
         self.share.configure(text="返回本句" if self.shared else f"编辑共享{section or ''}样式",
                              state="normal" if section else "disabled")
         self.card.configure(state="readonly" if rows and not self.shared else "disabled")
-        for button in (self.lock,self.reset,self.presets):
+        for button in (self.lock,self.reset,self.presets,self.gallery):
             button.configure(state="normal" if rows and not self.shared else "disabled")
         motions = {s["motion"] for s in states}
         styles = {s["style"] for s in states}
         self.big = motions=={"大字"}
         self.labels["size"].configure(text="字号 %" if self.big else "字号 px")
         show = set(FIELD_ORDER) if states else set()
+        for key, choices in (("motion",style_bank.motion_choices),("out_motion",style_bank.exit_choices)):
+            if states:
+                common = tuple(option for option in choices(states[0]) if all(option in choices(s) for s in states[1:]))
+                self.widgets[key].configure(values=common,state="readonly" if common else "disabled")
+                if not common:
+                    show.discard(key)
         if "打字" not in motions:
             show -= {"hold_time","cursor_width","blink_hz"}
         if "大字" not in motions:
@@ -279,6 +259,8 @@ class CueInspector(ttk.Frame):
             show.discard("rule")
         if "大字" in motions and len(motions)>1:
             show.discard("size")  # 百分比与像素不能混改。
+        if self.big:
+            show -= {"vertical","arrangement","angle","slant","leading","multiline","spacing"}
         if len(rows)==1 and not self.shared and self.big and states[0]["cut_mode"]=="逐字打点":
             self.beat.pack(fill="x",before=self.fields,pady=4)
         else:
