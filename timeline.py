@@ -52,9 +52,10 @@ class TimelineMixin(MusicSyncMixin):
         self.build_music_tools(f)
         button(f,"",lambda:self.zoom_by(1),"plus","right")
         self.zoom=tk.DoubleVar(value=4)
-        ttk.Scale(f,from_=0,to=8,length=145,variable=self.zoom,command=self.change_zoom).pack(side="right")
+        ttk.Scale(f,from_=0,to=8,length=122,variable=self.zoom,command=self.change_zoom).pack(side="right")
         button(f,"",lambda:self.zoom_by(-1),"minus","right")
-        label(f,"",textvariable=self.status,style="Hint.TLabel").pack_configure(padx=14)
+        status_bar=row(self.tracks,12,2,side="bottom")
+        self.timeline_status=label(status_bar,"",textvariable=self.status,style="Hint.TLabel")
         divider(self.tracks)
         self.scroll=ttk.Scrollbar(self.tracks,orient="horizontal",command=self.scroll_track)
         self.scroll.pack(side="bottom",fill="x")
@@ -244,6 +245,7 @@ class TimelineMixin(MusicSyncMixin):
 
     def _tl_update(self,t):
         self.playhead=t
+        self.update_preview_context(t)
         if not hasattr(self,"rule_h"):
             return
         if not self.start_sec<=t<=self.start_sec+self.span:
@@ -446,6 +448,14 @@ class TimelineMixin(MusicSyncMixin):
             start,end = segment["t0"],segment["t0"]+segment["dur"]
             if kind=="move":
                 start,end = self.target,self.target+segment["dur"]
+                if segment["_line"] in self.selected_lines:
+                    delta = start-segment["t0"]
+                    for cue in self.segs:
+                        if cue is not segment and cue["_line"] in self.selected_lines:
+                            left = self._x(cue["t0"]+delta)
+                            right = self._x(cue["t0"]+delta+cue["dur"])
+                            self.timeline.create_rectangle(left,self.rule_h,right,self.audio_y,
+                                                           outline=P.ACCENT,dash=(3,2),tags="drag_box")
             elif kind=="start":
                 start = min(self.target,end)
             else:
@@ -453,8 +463,13 @@ class TimelineMixin(MusicSyncMixin):
             note = f"{self.api.fmt_mmss(start)} – {self.api.fmt_mmss(end)} · {end-start:.3f} 秒"
             self.timeline.create_rectangle(self._x(start),self.rule_h,self._x(end),self.audio_y,
                                            outline=P.ACCENT,dash=(3,2),tags="drag_box")
-            self.timeline.create_text(self.gutter+8,self.rule_h+10,anchor="w",
-                                      text=note,fill=P.FG,tags="drag_box")
+            canvas = self.timeline
+            tx = max(self.gutter+6,min(e.x+12,canvas.winfo_width()-272))
+            ty = self.audio_y+5 if self.audio_y+30<canvas.winfo_height() else self.rule_h+4
+            item = canvas.create_text(tx,ty,anchor="nw",text=note,fill=P.FG,tags="drag_box")
+            x0,y0,x1,y1 = canvas.bbox(item)
+            backing = canvas.create_rectangle(x0-5,y0-2,x1+5,y1+2,fill=P.INK,outline=P.BORDER,tags="drag_box")
+            canvas.tag_lower(backing,item)
 
     def _tl_release(self,e):
         if self.gesture is None:

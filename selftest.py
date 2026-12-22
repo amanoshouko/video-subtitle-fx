@@ -1939,6 +1939,82 @@ def verify_workbench_workflow(app):
         check("保存已恢复工程后清理快照",not app.recovery_file.exists())
 
 
+def verify_design_flow(app):
+    import style_bank
+    from tkinter import ttk
+
+    print("\n[视觉与操作一致性]")
+    app.video.set("")
+    app.info = dict(w=640,h=360,fps=25.,dur=12.)
+    app.lyric.replace("1.0","end-1c","1 夜空 @主歌\n4 光影 @副歌\n7 往日 @副歌")
+    app._cue_data = {}
+    app._cue_text = app.lyric.get("1.0","end-1c")
+    app.redraw_editor()
+    app.select_cue(2)
+    app.seek(4.6,select=False)
+    panel = app.cue_panel
+    panel.toggle_shared()
+    before = app.project_data()
+    app.nudge_preview(10,0)
+    check("编辑共享样式时画面仅供查看，微调不写入单句",
+          panel.shared=="副歌" and app.project_data()==before and "预览仅查看" in app.preview_context.get())
+    panel.toggle_shared()
+    app.nudge_preview(10,0)
+    check("返回本句可独立调整位置",float(app.cue_data()["2"]["fields"]["pos_x"])>.5)
+    app.select_cue(1,4,locate=False)
+    before = app.project_data()
+    panel.values["cut_fx"].set("闪现")
+    panel.changed("cut_fx")
+    check("主副歌混选不显示或写入专属参数",not {"cut_fx","hold_time","size"}&set(panel.active_fields)
+          and app.project_data()==before)
+    app.apply_cue_style(fields={"size":"123"},lines=[1])
+    panel.values["motion"].set("淡入")
+    panel.changed("motion")
+    check("混选更换入场只重置变更单位的字号",
+          app.cue_data()["1"]["fields"]["size"]=="123" and app.cue_data()["2"]["fields"]["size"]=="96")
+    app.select_cue(2,locate=False)
+    panel.begin_time("start")
+    panel.time_values["start"].set("4.25")
+    app.refresh_cue_panel()
+    check("等待提交的时间输入不会被预览刷新覆盖",panel.time_values["start"].get()=="4.25")
+    app.select_cue(1,locate=False)
+    check("切换选句提交旧句时间编辑且不串句",app.segs[0]["t0"]==1. and app.segs[1]["t0"]==4.25
+          and app.selected_lines=={1} and bool(panel.time_entries["start"].bind("<FocusOut>")))
+    app.seek(5.,select=False)
+    app.update_idletasks()
+    check("播放头离开所选句时说明原因并提供定位",
+          app.playhead==5. and app.preview_locate.winfo_ismapped()
+          and app.preview_context.get()=="当前画面不含所选字幕")
+    panel.collapsed.add("精细调整")
+    panel.layout_sections()
+    panel.toggle_section("精细调整")
+    check("属性组可展开且保留当前选句",panel.rows["opacity"].winfo_manager()=="pack"
+          and app.selected_lines=={1})
+
+    win = app.show_gallery((1,))
+    before = app.project_data()
+    win.select("极简")
+    check("风格库显示作用范围，选中卡片时尚未改工程",
+          "第 1 行" in win.target_label.cget("text") and app.project_data()==before
+          and not win.apply_btn.instate(("disabled",)))
+    win.apply_selected()
+    check("确认套用风格仅更改目标字幕",style_bank.card_name(app.cue_data()["1"])=="极简"
+          and app.cue_data()["2"]==before["cues"]["2"])
+    app.set_work_range(4.4,6.0)
+    app.show_range_export()
+    scope = app.export_summary.get()
+    app._running = True
+    app.set_work_range(None,None)
+    check("出片中锁定实际导出范围摘要和入口",app.export_summary.get()==scope
+          and "1.60 秒" in scope and "40 帧" in scope and app.range_export_check.instate(("disabled",)))
+    app._running=False
+    app.update_export_scope()
+    app.export_win.withdraw()
+    style = ttk.Style(app)
+    check("主按钮悬停文字使用高对比颜色",
+          style.lookup("Accent.TButton","foreground",("active",))==app._P.FG)
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     print("=" * 62)
@@ -1998,7 +2074,8 @@ def main():
               ("风格复用",lambda: verify_style_reuse(app)),
               ("音乐同步",lambda: verify_music_sync(app)),
               ("边界回归",lambda: verify_v041_boundaries(app)),
-              ("工作台流程",lambda: verify_workbench_workflow(app))]
+              ("工作台流程",lambda: verify_workbench_workflow(app)),
+              ("界面诊断回归",lambda: verify_design_flow(app))]
     timings = []
     try:
         for name, fn in stages:

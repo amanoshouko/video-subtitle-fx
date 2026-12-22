@@ -545,7 +545,7 @@ class EditorMixin:
             return False
         self.project_path, self._saved = path, data
         self.clear_recovery()
-        self.project_title.set(Path(path).name+"  ▾")
+        self.project_title.set(Path(path).name)
         self.title(f"{Path(path).stem}  ·  字幕工具")
         self.status.set(f"已保存 {Path(path).name}")
         return True
@@ -637,7 +637,7 @@ class EditorMixin:
                 if choice is True:
                     self.load_project(data,original)
                     self._saved = None
-                    self.project_title.set(name+" · 已恢复  ▾")
+                    self.project_title.set(name+" · 已恢复")
                     self.save_recovery()
                     path.unlink(missing_ok=True)
                 elif choice is False:
@@ -705,7 +705,7 @@ class EditorMixin:
             self.read_line()
             self._tl_redraw()
         self.project_path, self._saved = path, self.project_data()
-        self.project_title.set((Path(path).name if path else "未命名工程")+"  ▾")
+        self.project_title.set(Path(path).name if path else "未命名工程")
         self.title(f"{Path(path).stem}  ·  字幕工具" if path else "字幕工具")
         self._undo.clear()
         self._redo.clear()

@@ -32,18 +32,26 @@ FIELD_ORDER = (
     "natural","cross_join","texture","opacity","edge","shade","keyword","accent","kana","rule",
 )
 PRIORITY = {
-    "大字": ("cut_mode","cut_interval","cut_fx","cut_duration","glow_strength","glow_range"),
-    "打字": ("enter_dur","hold_time","cursor_width","blink_hz","out_motion"),
-    "手写": ("write_on","write_dur","natural","cross_join","hand_style","texture"),
+    "大字": ("cut_mode","size","ink","cut_fx","cut_interval","cut_duration","glow_strength","glow_range"),
+    "打字": ("enter_dur","size","ink","hold_time","cursor_width","blink_hz","out_motion"),
+    "手写": ("write_on","size","ink","write_dur","natural","cross_join","hand_style","texture"),
 }
+GROUPS = (
+    ("常用",("font_label","size","ink")),
+    ("字体与位置",("font_label","size","ink","thickness","hand_style","pos_x","pos_y","rotation","vertical","arrangement")),
+    ("动效",("motion","enter_dur","exit_dur","out_motion","hold_time","cursor_width","blink_hz","cut_mode",
+             "cut_interval","cut_fx","cut_duration","hand_style","write_on","write_dur","natural","cross_join")),
+    ("精细调整",FIELD_ORDER),
+)
 
 
 class CueInspector(ttk.Frame):
     def __init__(self, parent, app):
-        super().__init__(parent)
+        super().__init__(parent,padding=(10,8))
         self.app = app
         self.lines = ()
         self.pending = None
+        self.pending_time = None
         self.shared = None
         self.values = {}
         self.widgets = {}
@@ -51,6 +59,8 @@ class CueInspector(ttk.Frame):
         self.labels = {}
         self.field_reset = {}
         self.active_fields = ()
+        self.sections = {}
+        self.section_rows = {}
         choices = {
             "font_label": ("字体", tuple(name for name,_ in app.api.FONT_CHOICES)),
             "thickness": ("字重", tuple(app.api.THICKNESS)),
@@ -63,7 +73,7 @@ class CueInspector(ttk.Frame):
             "cut_mode": ("切字方式", style_bank.CUT_MODES),
             "cut_fx": ("切换动效", style_bank.CUT_EFFECTS),
         }
-        self.title = ttk.Label(self, wraplength=220)
+        self.title = ttk.Label(self,style="InspectorTitle.TLabel",wraplength=250)
         self.title.pack(fill="x",pady=(0,5))
         bar = ttk.Frame(self)
         bar.pack(fill="x",pady=(0,4))
@@ -76,7 +86,7 @@ class CueInspector(ttk.Frame):
         bar.pack(fill="x",pady=(0,5))
         self.lock = ttk.Button(bar,text="设为独立",command=lambda:app.apply_cue_style(lock=True))
         self.lock.pack(side="left")
-        self.reset = ttk.Button(bar,text="重置",command=lambda:app.apply_cue_style(reset=True))
+        self.reset = ttk.Button(bar,text="重置覆盖",command=lambda:app.apply_cue_style(reset=True))
         self.reset.pack(side="left")
         self.presets = ttk.Button(bar,text="我的预设",command=lambda:app.manage_style_presets(self.lines))
         self.presets.pack(side="left")
@@ -93,11 +103,17 @@ class CueInspector(ttk.Frame):
             value = self.time_values[key] = tk.StringVar(self)
             entry = self.time_entries[key] = ttk.Entry(self.times,textvariable=value,width=7)
             entry.grid(row=row,column=col*2+1,sticky="ew",padx=(0,5),pady=2)
-            entry.bind("<Return>",lambda event,k=key:self.change_time(k))
+            entry.bind("<FocusIn>",lambda event,k=key:self.begin_time(k))
+            entry.bind("<FocusOut>",lambda event,k=key:self.flush_time(k))
+            entry.bind("<Return>",lambda event,k=key:self.confirm_time(k))
         self.locate = ttk.Button(self.times,text="定位本句",command=app.locate_cue)
         self.locate.grid(row=1,column=2,columnspan=2,sticky="e",pady=2)
         self.fields = ttk.Frame(self)
         self.fields.pack(fill="x")
+        for title,_ in GROUPS:
+            self.sections[title] = ttk.Button(self.fields,style="InspectorSection.TButton",
+                                             command=lambda name=title:self.toggle_section(name))
+        self.collapsed = {"动效","精细调整"}
         for key in FIELD_ORDER:
             line = self.rows[key] = ttk.Frame(self.fields)
             var = self.values[key] = tk.StringVar(self)
@@ -134,6 +150,26 @@ class CueInspector(ttk.Frame):
         self.flush()
         self.shared = None if self.shared else style_bank.LIVE_SECTIONS.get(self.card.get())
         self.app.refresh_cue_panel()
+        self.app.refresh_preview()
+
+    def toggle_section(self,name):
+        self.flush()
+        if name in self.collapsed:
+            self.collapsed.remove(name)
+        else:
+            self.collapsed.add(name)
+        self.layout_sections()
+
+    def layout_sections(self):
+        for widget in (*self.sections.values(),*self.rows.values()):
+            widget.pack_forget()
+        for title,keys in self.section_rows.items():
+            header = self.sections[title]
+            header.configure(text=("▸ " if title in self.collapsed else "▾ ")+title)
+            header.pack(fill="x",pady=(5,2))
+            if title not in self.collapsed:
+                for key in keys:
+                    self.rows[key].pack(fill="x",pady=1)
 
     def field_menu(self,event,key):
         if self.shared:
@@ -143,6 +179,10 @@ class CueInspector(ttk.Frame):
         menu.tk_popup(event.x_root,event.y_root)
 
     def write_fields(self, fields, lines=None):
+        fields = {key:value for key,value in fields.items()
+                  if key in self.active_fields or (key in ("size","out_motion") and "motion" in fields)}
+        if not fields:
+            return
         if self.shared:
             self.app.edit_shared_profile(self.shared,fields)
         else:
@@ -157,6 +197,8 @@ class CueInspector(ttk.Frame):
         return "break"
 
     def flush(self, key=None):
+        if key is None:
+            self.flush_time()
         if self.pending and (key is None or self.pending[0] == key):
             field, lines, original = self.pending
             self.pending = None
@@ -164,6 +206,8 @@ class CueInspector(ttk.Frame):
                 self.changed(field,lines)
 
     def changed(self, key, lines=None):
+        if key not in self.active_fields:
+            return
         value = self.values[key].get()
         if key in NUMERIC_FIELDS:
             _,low,high = NUMERIC_FIELDS[key]
@@ -183,13 +227,26 @@ class CueInspector(ttk.Frame):
             value = value=="开"
         fields = {key:value}
         if key=="motion":
-            if (value=="大字")!=self.big:
-                fields["size"] = "72" if value=="大字" else "96"
-            if value=="大字":
-                fields["out_motion"] = "切出"
-            elif self.values["out_motion"].get()=="退格" and value!="打字":
-                fields["out_motion"] = "淡出"
+            if not self.shared:
+                selected = set(self.lines if lines is None else lines)
+                per_line = {r["line"]:self.motion_fields(self.app.cue_style(r),value)
+                            for r in self.app.rows if r["line"] in selected}
+                self.app.apply_cue_style(lines=selected,per_line=per_line)
+                return
+            fields = self.motion_fields({"motion":"大字" if self.big else "",
+                                         "out_motion":self.values["out_motion"].get()},value)
         self.write_fields(fields,lines)
+
+    @staticmethod
+    def motion_fields(state,motion):
+        fields = {"motion":motion}
+        if (motion=="大字")!=(state["motion"]=="大字"):
+            fields["size"] = "72" if motion=="大字" else "96"
+        if motion=="大字":
+            fields["out_motion"] = "切出"
+        elif state["out_motion"]=="退格" and motion!="打字":
+            fields["out_motion"] = "淡出"
+        return fields
 
     def color(self,key):
         value = self.values[key].get()
@@ -199,7 +256,7 @@ class CueInspector(ttk.Frame):
             self.write_fields({key:value})
 
     def change_time(self,key):
-        if len(self.lines)!=1:
+        if len(self.lines)!=1 or self.shared or self.app.beat_mode:
             return "break"
         app = self.app
         index = next((i for i,s in enumerate(app.segs) if s["_line"]==self.lines[0]),None)
@@ -216,6 +273,25 @@ class CueInspector(ttk.Frame):
         if key=="duration":
             value += app.segs[index]["t0"]
         app.trim_cue(index,"start" if key=="start" else "end",value)
+        return "break"
+
+    def begin_time(self,key):
+        self.pending_time = key,self.lines,self.time_values[key].get()
+
+    def flush_time(self,key=None):
+        pending = self.pending_time
+        if pending is not None and (key is None or pending[0]==key):
+            field,lines,initial = pending
+            self.pending_time = None
+            if lines==self.lines and initial!=self.time_values[field].get():
+                self.change_time(field)
+
+    def confirm_time(self,key):
+        if self.pending_time:
+            self.flush_time(key)
+        else:
+            self.change_time(key)
+        self.begin_time(key)
         return "break"
 
     def display(self, rows, data):
@@ -258,6 +334,7 @@ class CueInspector(ttk.Frame):
         motions = {s["motion"] for s in states}
         styles = {s["style"] for s in states}
         self.big = motions=={"大字"}
+        self.mixed_size = "大字" in motions and not self.big
         self.labels["size"].configure(text="字号 %" if self.big else "字号 px")
         show = set(FIELD_ORDER) if states else set()
         for key, choices in (("motion",style_bank.motion_choices),("out_motion",style_bank.exit_choices)):
@@ -266,17 +343,17 @@ class CueInspector(ttk.Frame):
                 self.widgets[key].configure(values=common,state="readonly" if common else "disabled")
                 if not common:
                     show.discard(key)
-        if "打字" not in motions:
+        if motions!={"打字"}:
             show -= {"hold_time","cursor_width","blink_hz"}
-        if "大字" not in motions:
+        if not self.big:
             show -= {"cut_mode","cut_interval","cut_fx","cut_duration","glow_strength","glow_range"}
-        if "D" not in styles:
+        if styles!={"D"}:
             show -= {"hand_style","write_on","cross_join","natural","write_dur"}
-        if not styles.intersection(("A","B","C")):
+        if not styles or not styles.issubset(("A","B","C")):
             show.discard("rule")
-        if "大字" in motions and len(motions)>1:
+        if self.mixed_size:
             show.discard("size")  # 百分比与像素不能混改。
-        if self.big:
+        if "大字" in motions:
             show -= {"vertical","arrangement","angle","slant","leading","multiline","spacing"}
         if len(rows)==1 and not self.shared and self.big and states[0]["cut_mode"]=="逐字打点":
             self.beat.pack(fill="x",before=self.fields,pady=4)
@@ -287,18 +364,24 @@ class CueInspector(ttk.Frame):
             self.times.pack(fill="x",before=self.fields,pady=4)
             for key,value in (("start",timed["t0"]),("end",timed["t0"]+timed["dur"]),
                               ("duration",timed["dur"])):
-                self.time_values[key].set(f"{value:.3f}")
+                if not self.pending_time or self.pending_time[:2]!=(key,lines):
+                    self.time_values[key].set(f"{value:.3f}")
         else:
             self.times.pack_forget()
         mode = next(iter(motions)) if len(motions)==1 else None
-        priority = PRIORITY.get(mode,PRIORITY["手写"] if styles=={"D"} else ())
-        visible = tuple(k for k in dict.fromkeys((*priority,*FIELD_ORDER)) if k in show)
-        if visible != self.active_fields:
-            for k in self.active_fields:
-                self.rows[k].pack_forget()
-            for k in visible:
-                self.rows[k].pack(fill="x",pady=2)
-            self.active_fields = visible
+        priority = PRIORITY.get(mode,PRIORITY["手写"] if styles=={"D"} else GROUPS[0][1])
+        # 常用组只放首屏操作，其余相关参数仍可在各组展开。
+        remaining = set(show)
+        sections = {}
+        for title,keys in GROUPS:
+            group = tuple(k for k in (priority[:4] if title=="常用" else keys) if k in remaining)
+            if group:
+                sections[title] = group
+                remaining.difference_update(group)
+        if sections!=self.section_rows:
+            self.section_rows = sections
+            self.layout_sections()
+        self.active_fields = visible = tuple(k for group in sections.values() for k in group)
         for key in visible:
             reset = self.field_reset[key]
             if not self.shared and any(key in data.get(str(line),{}).get("fields",{}) for line in lines):

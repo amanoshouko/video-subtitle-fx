@@ -2296,6 +2296,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         }
 
         self._running = True
+        self.update_export_scope()
         self._cancel = False
         self.btn_go.configure(state="disabled")
         self.btn_stop.configure(state="normal")
@@ -2362,6 +2363,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                     self._finish(item[1])
                 elif kind == "err":
                     self._running = False
+                    self.update_export_scope()
                     self.btn_go.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
                     self.status.set("出错")
@@ -2373,6 +2375,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
 
     def _finish(self, res):
         self._running = False
+        self.update_export_scope()
         self.btn_go.configure(state="normal")
         self.btn_stop.configure(state="disabled")
         if not res:
