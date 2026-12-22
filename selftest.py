@@ -1717,6 +1717,108 @@ def verify_music_sync(app):
               f"{len(video)//(160*90*3)} 帧，音频 {dominant:.1f} Hz")
 
 
+def verify_v041_boundaries(app):
+    from pathlib import Path
+    from unittest.mock import patch
+
+    print("\n[v0.4.1] 重复歌词、帧边界、片尾粘贴和标记")
+    app.update()
+
+    def load_lyrics(text,duration=12.,fps=25.):
+        app.preview_stop()
+        app.video.set("")
+        app.info = dict(w=160,h=90,fps=fps,dur=duration)
+        app.loop_line.set(False)
+        app.loop_region.set(False)
+        app.offset.set("0")
+        app.overlap.set("0")
+        app.lyric.replace("1.0","end-1c",text)
+        app._cue_data = {}
+        app._cue_text = text
+        app.restore_music({})
+        app.select_cue(1)
+        app.start_sec = 0.
+        app._tl_redraw()
+
+    load_lyrics("光\n夜空\n夜空\n末")
+    app.select_cue(2)
+    app.apply_cue_style(card="月光 Live")
+    app.lyric.insert("2.0","夜空\n")
+    app.commit_edit()
+    app.redraw_editor()
+    check("在相同原文前插入歌词，独立样式跟随原句",
+          app.cue_data().get("3",{}).get("card")=="月光 Live" and "2" not in app.cue_data())
+    app.select_cue(4)
+    app.apply_cue_style(card="电影")
+    app.lyric.delete("3.0","4.0")
+    app.commit_edit()
+    app.redraw_editor()
+    check("删除重复歌词时只保留实际存活句的样式",
+          list(app.cue_data())==["3"] and app.cue_data()["3"].get("card")=="电影")
+
+    load_lyrics("1.05 光")
+    app._cue_data["1"] = {"duration":1.}
+    app.redraw_editor()
+    app.range_from_cues()
+    app._copied_cues = None
+    app.copy_range_cues()
+    check("从字幕建立区间，向两侧取整保留完整字幕",
+          app.range_bounds()==(1.04,2.08) and len(app._copied_cues or [])==1)
+
+    load_lyrics("0.0 星")
+    app.add_marker("第一个段落名称",.8)
+    app.add_marker("副歌",.84)
+    check("缩小时间轴后可直接命中被标签覆盖的标记",
+          app.marker_at(app._x(.84),9)=={"time":.84,"label":"副歌"})
+    app.add_marker("旧标记",1.04)
+    app.info["fps"] = 30.
+    with patch("music_sync.simpledialog.askstring",return_value="新名称"):
+        app.ask_marker(1.04,"旧标记")
+    check("换帧率后重命名保留标记原有素材时间",
+          app.song_markers[-1]=={"time":1.04,"label":"新名称"} and len(app.song_markers)==3)
+
+    load_lyrics("0.0 星\n2.0 空")
+    app.video.set(G.test_video())
+    app.info = G.probe_video(app.video.get())
+    app.muted = True
+    app.set_work_range(1.6,2.4)
+    try:
+        app.preview_play(0.)
+        first = app._pv_proc
+        app.loop_region.set(True)
+        app.change_region_loop()
+        check("播放中打开区间循环立即从入点取帧",
+              first is not None and app._pv_proc not in (None,first) and app._pv_t0==1.6)
+    finally:
+        app.preview_stop()
+
+    fps = 30000/1001
+    load_lyrics("0.0 星",duration=200/fps,fps=fps)
+    app._cue_data["1"] = {"duration":1.}
+    app.redraw_editor()
+    app.copy_cues()
+    app.set_work_range(100/fps,200/fps)
+    with patch("timeline.messagebox.askyesno",return_value=True):
+        app.fit_paste_range()
+    check("分数帧率下拉伸粘贴可精确贴到片尾",
+          len(app.segs)==2 and abs(app.segs[-1]["t0"]+app.segs[-1]["dur"]-200/fps)<=.0005)
+
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        ffmpeg = G.find_tool("ffmpeg")
+        source = str(Path(folder)/"fractional.mkv")
+        subprocess.run([ffmpeg,"-v","error","-f","lavfi","-i","color=s=160x90:r=30000/1001",
+                        "-frames:v","200","-c:v","libx264",source],check=True,capture_output=True)
+        app.info = G.probe_video(source)
+        app.set_work_range(0.,app.info["dur"])
+        start,end = app.range_bounds()
+        result = G.render_job(dict(video=source,segs=[],w=160,h=90,fps=app.info["fps"],start=start,end=end,
+            style=app.style.get(),params=app.params(),font=app.font_path(),name="tail",
+            formats=["prores"],out_dir=folder))
+        frames = subprocess.check_output([ffmpeg,"-v","error","-i",result["prores"],
+                                          "-an","-f","rawvideo","-pix_fmt","rgba","-"])
+        check("200 帧 29.97fps MKV 的区间导出保留最后一帧",len(frames)==200*160*90*4)
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     print("=" * 62)
@@ -1774,7 +1876,8 @@ def main():
               ("盗作 Live",lambda: verify_live_profiles(app)),
               ("逐句剪辑",lambda: verify_cue_editing(app)),
               ("风格复用",lambda: verify_style_reuse(app)),
-              ("音乐同步",lambda: verify_music_sync(app))]
+              ("音乐同步",lambda: verify_music_sync(app)),
+              ("边界回归",lambda: verify_v041_boundaries(app))]
     timings = []
     try:
         for name, fn in stages:

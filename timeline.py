@@ -728,16 +728,20 @@ class TimelineMixin(MusicSyncMixin):
         self.cue_panel.flush()
         self.preview_stop()
         self._reparse()
-        target = round(self.playhead if point is None else point,3)
+        target = self.playhead if point is None else point
         offset = self.offset_value()
         if self.offset_error or target<offset or target<0:
             self.status.set("当前位置无法粘贴字幕")
             return "break"
-        if ratio!=1:
-            scaled = []
-            for delta,body,suffix,item in copied:
-                begin = round(delta*ratio,3)
-                duration = round((delta+item["duration"])*ratio,3)-begin
+        prepared = []
+        origin = target-offset
+        for delta,body,suffix,item in copied:
+            # Quantize absolute endpoints once so an exact in/out fit does not
+            # accumulate one rounding error at the start and another in length.
+            begin = round(origin+delta*ratio,3)
+            end = round(origin+(delta+item["duration"])*ratio,3)
+            duration = round(end-begin,3)
+            if ratio!=1:
                 beats = self.split_suffix("句"+suffix)[3].get("beats",[])
                 taps = [round(b*ratio,3) for b in beats]
                 if (duration<.001 or any(a>=b for a,b in zip([0]+taps,taps))
@@ -746,14 +750,13 @@ class TimelineMixin(MusicSyncMixin):
                     return "break"
                 if taps:
                     suffix = self.api.RE_BEATS.sub("",suffix)+self.api.beat_suffix(taps)
-                scaled.append((begin,body,suffix,dict(item,duration=round(duration,3))))
-            if any(a[0]>=b[0] for a,b in zip(scaled,scaled[1:])):
-                self.status.set("区间太短，拉伸后的句首重合")
-                return "break"
-            copied = scaled
-        end = max(round(target+delta+item["duration"],3) for delta,_,_,item in copied)
-        limit = self.info["dur"]
-        if ((limit and end>limit) or
+            prepared.append((begin,body,suffix,dict(item,duration=duration)))
+        if ratio!=1 and any(a[0]>=b[0] for a,b in zip(prepared,prepared[1:])):
+            self.status.set("区间太短，拉伸后的句首重合")
+            return "break"
+        end = max(round(begin+offset,3)+item["duration"] for begin,_,_,item in prepared)
+        limit = self.frame_time(self.info["dur"])
+        if ((limit and end>limit+.001000001) or
                 any(s["t0"]<end-.0005 and s["t0"]+s["dur"]>target+.0005 for s in self.segs)):
             self.status.set("粘贴范围越界或已有字幕，请移到空档")
             return "break"
@@ -770,8 +773,8 @@ class TimelineMixin(MusicSyncMixin):
         raw[line-1:line-1] = [""]*len(copied)
         self.lyric.replace("1.0","end-1c","\n".join(raw))
         lines = set()
-        for n,(delta,body,suffix,item) in enumerate(copied,line):
-            self.set_line_time(n,round(target+delta-offset,3),body,suffix)
+        for n,(begin,body,suffix,item) in enumerate(prepared,line):
+            self.set_line_time(n,begin,body,suffix)
             remapped[str(n)] = deepcopy(item)
             lines.add(n)
         self.finish_cue_timing(remapped,lines,line)

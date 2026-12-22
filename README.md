@@ -102,7 +102,7 @@ python scripts/build.py --png frames --video input.mp4 --out out --name mysong
 ## 自检
 
 ```bash
-python selftest.py          # 验收（Windows 当前 268 项），改完代码必跑
+python selftest.py          # 验收（Windows 当前 276 项），改完代码必跑
 python gui.py --smoke       # 只测能不能建窗口
 python gui.py --selftest    # 跑一遍完整出片管线
 ```

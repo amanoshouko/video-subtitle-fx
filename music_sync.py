@@ -92,11 +92,18 @@ class MusicSyncMixin:
                          state=valid if getattr(self,"_copied_cues",None) else "disabled")
         menu.add_command(label="清除区间",command=lambda:self.set_work_range(None,None))
 
-    def frame_time(self,t):
+    def frame_time(self,t,*,edge=None):
         fps = max(1.,self.info["fps"])
-        frame = round(max(0.,t)*fps)
+        position = max(0.,t)*fps
+        if edge=="start":
+            frame = math.floor(position+1e-7)
+        elif edge=="end":
+            frame = math.ceil(position-1e-7)
+        else:
+            frame = round(position)
         if self.info["dur"]:
-            frame = min(frame,math.floor(self.info["dur"]*fps+1e-6))
+            # MKV duration may be rounded to milliseconds, slightly below EOF.
+            frame = min(frame,round(self.info["dur"]*fps))
         return frame/fps
 
     def range_bounds(self):
@@ -147,7 +154,9 @@ class MusicSyncMixin:
     def range_from_cues(self):
         cues = [s for s in self.segs if s["_line"] in self.selected_lines]
         if cues:
-            return self.set_work_range(min(s["t0"] for s in cues),max(s["t0"]+s["dur"] for s in cues))
+            start = self.frame_time(min(s["t0"] for s in cues),edge="start")
+            end = self.frame_time(max(s["t0"]+s["dur"] for s in cues),edge="end")
+            return self.set_work_range(start,end)
         self.status.set("请先选择已定时的字幕")
         return "break"
 
@@ -156,6 +165,8 @@ class MusicSyncMixin:
             self.loop_line.set(False)
         if self._pv_playing:
             self._loop_range = self.loop_bounds()
+            if self._loop_range and not self._loop_range[0]<=self.playhead<self._loop_range[1]:
+                self.preview_play(self._loop_range[0],repeat=True)
         self.status.set("循环区间" if self.loop_region.get() else "连续播放")
 
     def show_range_export(self):
@@ -166,10 +177,13 @@ class MusicSyncMixin:
     def add_marker(self,label,point=None):
         if self.beat_mode:
             return False
+        time = round(self.frame_time(self.playhead if point is None else point),6)
+        return self.store_marker(label,time)
+
+    def store_marker(self,label,time):
         label = " ".join(label.split())[:48].strip()
         if not label:
             return False
-        time = round(self.frame_time(self.playhead if point is None else point),6)
         mark = dict(time=time,label=label)
         if mark in self.song_markers:
             return False
@@ -187,7 +201,10 @@ class MusicSyncMixin:
         self.preview_stop()
         label = simpledialog.askstring("歌曲段落标记","段落名称",initialvalue=initial,parent=self)
         if label:
-            self.add_marker(label,point)
+            if time is not None and any(m["time"]==time for m in self.song_markers):
+                self.store_marker(label,time)
+            else:
+                self.add_marker(label,point)
 
     def delete_marker(self,time):
         if self.beat_mode or not any(m["time"]==time for m in self.song_markers):
@@ -199,7 +216,8 @@ class MusicSyncMixin:
 
     def marker_at(self,x,y):
         if y<19:
-            return next((mark for left,right,mark in self.marker_hits if left<=x<=right),None)
+            hits = [mark for left,right,mark in self.marker_hits if left<=x<=right]
+            return min(hits,key=lambda mark:abs(x-self._x(mark["time"])),default=None)
 
     def draw_music_ruler(self,canvas,width):
         self.marker_hits = []
