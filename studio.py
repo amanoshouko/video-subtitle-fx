@@ -1,6 +1,7 @@
 """字幕工作台。编辑命令在 editor，音视频与出片由 gui 提供。"""
+import math
 import tkinter as tk
-from tkinter import ttk
+from tkinter import simpledialog, ttk
 from PIL import Image, ImageDraw, ImageTk
 import theme
 import style_bank
@@ -212,7 +213,7 @@ class StudioMixin(TimelineMixin):
                     ("另存为","Ctrl+Shift+S",lambda:self.save_project(True)),("选择视频","",self.pick_video),
                     ("导入歌词","",self.import_txt),("导出","Ctrl+E",self.show_export)]),
             ("编辑",[("撤销","Ctrl+Z",self.undo),("重做","Ctrl+Y",self.redo),
-                    ("查找歌词","Ctrl+F",lambda:self.search_toggle(True)),("校验歌词","",self.validate_only)]),
+                    ("查找歌词","Ctrl+F",lambda:self.search_toggle(True)),("出片检查","",self.show_preflight)]),
             ("视图",[("专注预览","F11",self.toggle_focus),("透明网格","",self.toggle_checker),
                     ("重画预览","",self.refresh_preview),("显示或隐藏日志","",self._toggle_log),
                     ("恢复布局","",self._init_sash)])]:
@@ -371,7 +372,7 @@ class StudioMixin(TimelineMixin):
         if self.beat_mode or not 0<=i<len(self.filtered):
             return
         self.listing.focus_set()
-        self.select_cue(self.filtered[i]["line"],getattr(e,"state",0))
+        self.select_cue(self.filtered[i]["line"],getattr(e,"state",0),locate=False)
         self._cue_row_drag = None if edit or e.state & 5 or self.filter.get() else (i,e.y)
         if edit:
             self.lyrics_tab(1)
@@ -405,7 +406,7 @@ class StudioMixin(TimelineMixin):
             return
         line = self.filtered[index]["line"]
         if line not in self.selected_lines:
-            self.select_cue(line)
+            self.select_cue(line,locate=False)
         self.listing.focus_set()
         menu = tk.Menu(self,tearoff=False)
         if len(self.selected_lines)==1:
@@ -450,7 +451,9 @@ class StudioMixin(TimelineMixin):
                     return "break"
         self.commit_edit()
         items = self.cue_data()
-        originals = {r["line"]:items.pop(str(r["line"]),{}) for r in slots}
+        for r in slots:
+            self.identify_cue(items,r["line"])
+        originals = {r["line"]:items.pop(str(r["line"])) for r in slots}
         for slot,source in zip(slots,moved):
             dest = slot["line"]
             item = originals[source["line"]]
@@ -510,6 +513,8 @@ class StudioMixin(TimelineMixin):
         meta.bind("<Button-1>",lambda e:self.material_info())
         button(f,"",self.toggle_focus,"fit","right")
         self.grid_btn=button(f,"",self.toggle_checker,"grid","right")
+        self.guides=tk.BooleanVar(self,value=False)
+        ttk.Checkbutton(f,text="参考线",variable=self.guides,command=self.refresh_preview).pack(side="right")
         self.loop_btn=ttk.Checkbutton(f,text=" 循环本句",variable=self.loop_line,
                                      command=self.change_loop,style="Custom.TCheckbutton")
         self.loop_btn.pack(side="right",padx=7)
@@ -534,12 +539,16 @@ class StudioMixin(TimelineMixin):
             b=button(controls,"",cmd,name)
             if name=="play":
                 self.btn_playprev=b
-        self.preview=tk.Label(self.stage,bg=P.INK,bd=0,highlightthickness=0,width=1,height=1)
+        self.preview=tk.Label(self.stage,bg=P.INK,bd=0,highlightthickness=0,width=1,height=1,takefocus=True)
         self.preview.pack(fill="both",expand=True,padx=4)
         self.preview.bind("<Button-1>",self.drag_begin)
         self.preview.bind("<B1-Motion>",self.drag_move)
         self.preview.bind("<ButtonRelease-1>",self.drag_end)
-        self.preview.bind("<Motion>",lambda e:self.preview.configure(cursor="fleur" if self.hit(e) else ""))
+        self.preview.bind("<Double-Button-1>",self.edit_preview_text)
+        self.preview.bind("<Motion>",self.preview_pointer)
+        for key,dx,dy in (("Left",-1,0),("Right",1,0),("Up",0,-1),("Down",0,1)):
+            self.preview.bind(f"<{key}>",lambda e,x=dx,y=dy:self.nudge_preview(x,y))
+            self.preview.bind(f"<Shift-{key}>",lambda e,x=dx,y=dy:self.nudge_preview(x*10,y*10))
         self._box=None
         self._tiles=None
 
@@ -610,7 +619,7 @@ class StudioMixin(TimelineMixin):
         scale=min(scale,4096/max(w,h))  # 仅限制预览缓冲区
         return max(2,int(w*scale)),max(2,int(h*scale))
 
-    def display_frame(self,bg,overlay):
+    def display_frame(self,bg,overlay,selected=None,foreground=None):
         size=self.display_size()
         if self.checker:
             if self._tiles is None or self._tiles.size!=size:
@@ -631,10 +640,32 @@ class StudioMixin(TimelineMixin):
         else:
             base=Image.new("RGB",size,"#20232e")
         ink=overlay.resize(size,Image.Resampling.BILINEAR if self._pv_playing else Image.LANCZOS)
-        self._box=ink.getbbox()
+        active = selected.resize(size,Image.LANCZOS) if selected is not None else None
+        top = foreground.resize(size,Image.LANCZOS) if foreground is not None else None
+        self._box=active.getbbox() if active is not None else None
+        base=Image.alpha_composite(base.convert("RGBA"),ink)
         if not self._pv_playing:
-            self._layers=base,ink
-        self.put_image(Image.alpha_composite(base.convert("RGBA"),ink).convert("RGB"))
+            self._layers=base,active
+            self._foreground=top
+        merged = Image.alpha_composite(base,active) if active is not None else base.copy()
+        if top is not None:
+            merged.alpha_composite(top)
+        self.put_image(self.draw_monitor_guides(merged,self._box).convert("RGB"))
+
+    def draw_monitor_guides(self,image,box):
+        pen = ImageDraw.Draw(image)
+        w,h = image.size
+        if self.guides.get() and not self._pv_playing:
+            safe = max(1,int(min(w,h)*.055))
+            pen.rectangle((safe,safe,w-safe-1,h-safe-1),outline="#86a6b5")
+            pen.line((w//2,safe,w//2,h-safe),fill="#698594")
+            pen.line((safe,h//2,w-safe,h//2),fill="#698594")
+        if box and self.cue_scope:
+            l,t,r,b = box
+            pen.rectangle(box,outline=P.ACCENT)
+            for x,y in ((l,t),(r,t),(l,b),(r,b)):
+                pen.rectangle((x-3,y-3,x+3,y+3),fill=P.ACCENT)
+        return image
 
     def put_image(self,im):
         self._photo=ImageTk.PhotoImage(im,master=self)
@@ -643,35 +674,83 @@ class StudioMixin(TimelineMixin):
     def hit(self,e):
         if self._pv_playing or not self._box or self.beat_mode or not self.segs:
             return False
-        w,h=self._layers[0].size
-        x=e.x-(self.preview.winfo_width()-w)/2
-        y=e.y-(self.preview.winfo_height()-h)/2
+        x,y=self.monitor_point(e)
         l,t,r,b=self._box
         return l-6<=x<=r+6 and t-6<=y<=b+6
 
+    def monitor_point(self,e):
+        w,h=self._layers[0].size
+        return e.x-(self.preview.winfo_width()-w)/2,e.y-(self.preview.winfo_height()-h)/2
+
+    def preview_corner(self,e):
+        if not self.cue_scope:
+            return False
+        x,y = self.monitor_point(e)
+        l,t,r,b = self._box
+        return min(abs(x-l),abs(x-r))<=7 and min(abs(y-t),abs(y-b))<=7
+
+    def preview_pointer(self,e):
+        cursor = ""
+        if self.hit(e):
+            cursor = "sizing" if self.preview_corner(e) else "fleur"
+        self.preview.configure(cursor=cursor)
+
+    def preview_cue(self):
+        return next((s for s in self.segs if self.selected_lines=={s["_line"]}),None)
+
     def drag_begin(self,e):
         if self.hit(e):
-            sg=self.segs[self.cur_idx]
-            if sg["_line"]!=self._line or sum(s["t0"]<=self.playhead<s["t0"]+s["dur"] for s in self.segs)!=1:
-                self.status.set("请在只有本句的画面上拖动字幕")
+            sg=self.preview_cue()
+            if sg is None:
                 return
             p=self.api.prepare_segment(sg,self.style.get(),self.params())["params"]
-            self._drag=e.x,e.y,p["x"],p["y"],self._line
+            self.preview.focus_set()
+            self._drag=e.x,e.y,p["x"],p["y"],sg["_line"]
+            self._drag_scale=(self._box,p["size"],90 if p.get("motion")=="大字" else 400) if self.preview_corner(e) else None
+
+    def preview_scale(self,e):
+        box,size,limit = self._drag_scale
+        l,t,r,b = box
+        ox = self._drag[0]-(self.preview.winfo_width()-self._layers[0].width)/2
+        oy = self._drag[1]-(self.preview.winfo_height()-self._layers[0].height)/2
+        x,y = self.monitor_point(e)
+        cx,cy = (l+r)/2,(t+b)/2
+        ratio = math.hypot(x-cx,y-cy)/max(1,math.hypot(ox-cx,oy-cy))
+        return max(8,min(limit,round(size*ratio)))
 
     def drag_move(self,e):
         if self._drag:
             x,y,_,_,_=self._drag
             base,ink=self._layers
             out=base.copy()
-            out.paste(ink,(e.x-x,e.y-y),ink)
-            self.put_image(out)
+            if self._drag_scale:
+                box,old,_ = self._drag_scale
+                l,t,r,b = box
+                ratio = self.preview_scale(e)/old
+                crop = ink.crop(box).resize((max(1,round((r-l)*ratio)),max(1,round((b-t)*ratio))),Image.LANCZOS)
+                xx,yy = (l+r-crop.width)//2,(t+b-crop.height)//2
+                out.alpha_composite(crop,(xx,yy))
+                box = (xx,yy,xx+crop.width,yy+crop.height)
+            else:
+                dx,dy = e.x-x,e.y-y
+                out.alpha_composite(ink,(dx,dy))
+                l,t,r,b = self._box
+                box = (l+dx,t+dy,r+dx,b+dy)
+            if self._foreground is not None:
+                out.alpha_composite(self._foreground)
+            self.put_image(self.draw_monitor_guides(out,box).convert("RGB"))
 
     def drag_end(self,e):
         if self._drag:
             x,y,px,py,line=self._drag
+            size = self.preview_scale(e) if self._drag_scale else None
             self._drag=None
-            if self._line!=line or self._pv_playing or abs(e.x-x)+abs(e.y-y)<3:
+            self._drag_scale=None
+            if self.selected_lines!={line} or self._pv_playing or abs(e.x-x)+abs(e.y-y)<3:
                 self.refresh_preview()
+                return
+            if size is not None:
+                self.apply_cue_style(fields={"size":str(size)},lines=[line])
                 return
             w,h=self._layers[0].size
             if self.cue_scope:
@@ -682,6 +761,28 @@ class StudioMixin(TimelineMixin):
             for key,v in (("x",px+(e.x-x)/w),("y",py+(e.y-y)/h)):
                 self.line_fields[key].set(f"{min(1,max(0,v)):.4f}")
             self.apply_line()
+
+    def nudge_preview(self,dx,dy):
+        cue = self.preview_cue()
+        if cue and self._box and not self._pv_playing and not self.beat_mode:
+            p = self.api.prepare_segment(cue,self.style.get(),self.params())["params"]
+            values = {"pos_x":p["x"]+dx/self.info["w"],"pos_y":p["y"]+dy/self.info["h"]}
+            self.apply_cue_style(fields={k:f"{max(0,min(1,v)):.6f}" for k,v in values.items()})
+        return "break"
+
+    def edit_preview_text(self,event):
+        if not self.hit(event):
+            return "break"
+        self._drag = None
+        cue = self.preview_cue()
+        row = next(r for r in self.rows if r["line"]==cue["_line"])
+        value = simpledialog.askstring("编辑本句","字幕文字",initialvalue=row["text"],parent=self)
+        if value and value.strip() and value!=row["text"]:
+            self.commit_edit()
+            data = self.cue_data()
+            self.set_line_time(row["line"],row["t0"],value.strip().replace("\n","\\n"),row["suffix"])
+            self.finish_cue_timing(data,{row["line"]},row["line"])
+        return "break"
 
     gallery=None
 
@@ -1121,7 +1222,8 @@ class StudioMixin(TimelineMixin):
         f.pack(expand=True,fill="both")
         label(row(f),"导出字幕",style="Brand.TLabel")
         r=row(f,gap=6)
-        self.range_export_check=ttk.Checkbutton(r,text="只导出所选区间",variable=self.export_region)
+        self.range_export_check=ttk.Checkbutton(r,text="只导出所选区间",variable=self.export_region,
+                                               command=self.update_export_scope)
         self.range_export_check.pack(side="left")
         label(r,"",textvariable=self.range_label)
         self.update_range_label()
@@ -1145,13 +1247,31 @@ class StudioMixin(TimelineMixin):
         self.pbar_txt=ttk.Label(f,text="",style="Mono.TLabel")
         self.pbar_txt.pack(anchor="w")
         r=row(f,gap=6)
-        button(r,"校验歌词",self.validate_only)
+        button(r,"出片检查",lambda:self.show_preflight(self.export_region.get()))
         button(r,"打开输出目录",self.open_out)
         self.btn_go=button(r,"开始导出",self.start,side="right",primary=True)
         self.btn_stop=button(r,"取消",self.stop,side="right",state="disabled")
+        self.export_summary=tk.StringVar(self)
+        label(f,"",textvariable=self.export_summary)
+        self.update_export_scope()
 
-    def show_export(self):
+    def update_export_scope(self):
+        if not hasattr(self,"export_summary"):
+            return
+        bounds = self.export_bounds(True) if self.export_region.get() else None
+        start,end = bounds or self.export_bounds()
+        count = max(1,round((end-start)*self.info["fps"]))
+        title = "导出区间" if bounds else "导出整首"
+        fmt = self.api.fmt_mmss
+        self.export_summary.set(f"{title}  ·  {fmt(start)} – {fmt(end)}  ·  {count} 帧")
+        self.btn_go.configure(text=title)
+
+    def show_export(self,*,region=False):
         win=self.export_win
+        if not self._running:
+            self._reparse()
+            self.export_region.set(bool(region and self.range_bounds()))
+            self.update_export_scope()
         win.update_idletasks()
         x=self.winfo_rootx()+(self.winfo_width()-win.winfo_reqwidth())//2
         y=self.winfo_rooty()+(self.winfo_height()-win.winfo_reqheight())//2

@@ -3,6 +3,7 @@ import json
 import math
 import os
 import tempfile
+import uuid
 from collections import Counter
 from copy import deepcopy
 from difflib import SequenceMatcher
@@ -184,6 +185,12 @@ class EditorMixin:
         result.update(data.get("fields",{}))
         return result
 
+    def identify_cue(self,data,line):
+        item = data.setdefault(str(line),{})
+        if "id" not in item:
+            item["id"] = uuid.uuid4().hex
+        return item
+
     def apply_cue_style(self, card=None, fields=None, *, reset=False, reset_key=None, lock=False,
                         lines=None, per_line=None, preset_name=None):
         if self.beat_mode:
@@ -242,6 +249,7 @@ class EditorMixin:
                     item.pop("preset_name",None)
             if item:
                 data[key] = item
+                self.identify_cue(data,key)
             else:
                 data.pop(key,None)
         self._cue_text = self.lyric.get("1.0","end-1c")
@@ -536,6 +544,7 @@ class EditorMixin:
             messagebox.showerror("工程未保存",str(e))
             return False
         self.project_path, self._saved = path, data
+        self.clear_recovery()
         self.project_title.set(Path(path).name+"  ▾")
         self.title(f"{Path(path).stem}  ·  字幕工具")
         self.status.set(f"已保存 {Path(path).name}")
@@ -548,6 +557,105 @@ class EditorMixin:
         choice = messagebox.askyesnocancel("工程尚未保存","保存当前修改吗？")
         return choice is False or (choice is True and self.save_project())
 
+    def init_recovery(self):
+        self.recovery_dir = self.root_dir/"saves"/"recovery"
+        self.recovery_file = self.recovery_dir/f"{os.getpid()}-{uuid.uuid4().hex}.json"
+        self._recovery_state = None
+        self.after(600,self.offer_recovery)
+        self.after(12000,self.recovery_tick)
+
+    def clear_recovery(self):
+        if hasattr(self,"recovery_file"):
+            try:
+                self.recovery_file.unlink(missing_ok=True)
+                self._recovery_state = None
+            except OSError as e:
+                self.log(f"无法清除恢复快照 · {e}")
+
+    def save_recovery(self):
+        data = self.project_data()
+        if data==self._saved or (data==self._recovery_state and self.recovery_file.is_file()):
+            return
+        self.recovery_file.parent.mkdir(parents=True,exist_ok=True)
+        write_json(self.recovery_file,{"original":self.project_path,"project":data})
+        self._recovery_state = data
+
+    def recovery_tick(self):
+        try:
+            if not self.beat_mode:
+                if self.project_data()==self._saved:
+                    if self._recovery_state is not None:
+                        self.clear_recovery()
+                else:
+                    self.save_recovery()
+        except (OSError,ValueError) as e:
+            self.log(f"恢复快照保存失败 · {e}")
+        finally:
+            self.after(12000,self.recovery_tick)
+
+    def recovery_owner_running(self,path):
+        pid = int(path.name.split("-",1)[0])
+        if os.name=="nt":
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000,False,pid)
+            if not handle:
+                return ctypes.windll.kernel32.GetLastError()==5
+            try:
+                code = ctypes.c_ulong()
+                return (not ctypes.windll.kernel32.GetExitCodeProcess(handle,ctypes.byref(code))
+                        or code.value==259)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid,0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def offer_recovery(self):
+        if self.project_data()!=self._saved or self.project_path:
+            return
+        try:
+            candidates = [p for p in self.recovery_dir.glob("[0-9]*-*.json")
+                          if p.name.split("-",1)[0].isdecimal() and not self.recovery_owner_running(p)]
+            for path in sorted(candidates,key=lambda p:p.stat().st_mtime,reverse=True):
+                try:
+                    saved = json.loads(path.read_text("utf-8"))
+                    original = saved["original"]
+                    if original is not None and not isinstance(original,str):
+                        raise ValueError("恢复工程路径无效")
+                    data = saved["project"]
+                    self.validate_project(data)
+                except (KeyError,ValueError,TypeError) as e:
+                    self.log(f"跳过损坏的恢复快照 · {e}")
+                    continue
+                name = Path(original).name if original else "未命名工程"
+                choice = messagebox.askyesnocancel("恢复未保存的工程",
+                    f"发现「{name}」的自动恢复快照。\n是：恢复　否：丢弃　取消：留到下次",parent=self)
+                if choice is True:
+                    self.load_project(data,original)
+                    self._saved = None
+                    self.project_title.set(name+" · 已恢复  ▾")
+                    self.save_recovery()
+                    path.unlink(missing_ok=True)
+                elif choice is False:
+                    path.unlink(missing_ok=True)
+                break
+        except OSError as e:
+            self.log(f"无法读取恢复快照 · {e}")
+
+    def validate_project(self,data):
+        if (not isinstance(data,dict) or data.get("format") not in ("subtitle-studio/1","subtitle-studio/2")
+                or not isinstance(data.get("lyrics"),str) or not isinstance(data.get("video"),str)):
+            raise ValueError("请选择由「保存工程」生成的 JSON")
+        self.validate_settings(data.get("params"), STYLE_KEYS+TIMING_KEYS)
+        self.validate_profiles(data)
+        self.validate_cue_data(data)
+        validate_music(data.get("music",{}))
+        self.validate_settings(data.get("output"), OUTPUT_KEYS)
+
     def open_project(self):
         if self._running or self.beat_mode:
             self.status.set("请先结束出片或点拍")
@@ -557,19 +665,16 @@ class EditorMixin:
             return
         try:
             data = json.loads(Path(path).read_text("utf-8-sig"))
-            if (not isinstance(data,dict) or data.get("format") not in ("subtitle-studio/1","subtitle-studio/2")
-                    or not isinstance(data.get("lyrics"),str) or not isinstance(data.get("video"),str)):
-                raise ValueError("请选择由「保存工程」生成的 JSON")
-            self.validate_settings(data.get("params"), STYLE_KEYS+TIMING_KEYS)
-            self.validate_profiles(data)
-            self.validate_cue_data(data)
-            validate_music(data.get("music",{}))
-            self.validate_settings(data.get("output"), OUTPUT_KEYS)
+            self.validate_project(data)
         except (ValueError,OSError,TypeError) as e:
             messagebox.showerror("工程未打开",str(e))
             return
         if not self.can_leave():
             return
+        self.clear_recovery()
+        self.load_project(data,path)
+
+    def load_project(self,data,path):
         self.preview_stop()
         self.loop_region.set(False)
         self.export_region.set(False)
@@ -600,8 +705,8 @@ class EditorMixin:
             self.read_line()
             self._tl_redraw()
         self.project_path, self._saved = path, self.project_data()
-        self.project_title.set(Path(path).name+"  ▾")
-        self.title(f"{Path(path).stem}  ·  字幕工具")
+        self.project_title.set((Path(path).name if path else "未命名工程")+"  ▾")
+        self.title(f"{Path(path).stem}  ·  字幕工具" if path else "字幕工具")
         self._undo.clear()
         self._redo.clear()
 
@@ -610,9 +715,16 @@ class EditorMixin:
         if not isinstance(cues,dict):
             raise ValueError("本句设置格式不正确")
         count = len(data["lyrics"].split("\n"))
+        ids = set()
         for line, item in cues.items():
             if not line.isdecimal() or not 1 <= int(line) <= count or not isinstance(item,dict):
                 raise ValueError("本句设置没有对应歌词")
+            if "id" in item:
+                cue_id = item["id"]
+                if (not isinstance(cue_id,str) or len(cue_id)!=32
+                        or any(c not in "0123456789abcdef" for c in cue_id) or cue_id in ids):
+                    raise ValueError("字幕标识无效或重复")
+                ids.add(cue_id)
             if ("card" in item or "card_id" in item) and style_bank.card_name(item) not in (*style_bank.CARDS,*self.api.PENS):
                 raise ValueError("未知的本句风格")
             if "preset_name" in item and not isinstance(item["preset_name"],str):

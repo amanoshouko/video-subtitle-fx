@@ -127,6 +127,7 @@ class MusicSyncMixin:
             self.export_region.set(False)
         if hasattr(self,"range_export_check"):
             self.range_export_check.configure(state="normal" if bounds else "disabled")
+            self.update_export_scope()
 
     def set_work_range(self,start,end):
         if self.beat_mode:
@@ -171,8 +172,7 @@ class MusicSyncMixin:
 
     def show_range_export(self):
         if self.range_bounds():
-            self.export_region.set(True)
-            self.show_export()
+            self.show_export(region=True)
 
     def add_marker(self,label,point=None):
         if self.beat_mode:

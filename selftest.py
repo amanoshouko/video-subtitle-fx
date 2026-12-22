@@ -846,6 +846,7 @@ def verify_studio(app):
     app.zoom_by(1)
     app.scroll_track("moveto",0)
     check("缩放时间轴后坐标可逆",app.span==8 and abs(app._tl_at(app._x(2.5))-2.5)<.001)
+    app.trim_cue(0,"end",3.7)  # 平移验收有独立空档，避免命中下一句。
     app.seek(2.)
     y=(app.audio_y+app.rule_h)/2
     app._tl_press(Point(x=app._x(2.),y=y))
@@ -1412,6 +1413,7 @@ def verify_cue_editing(app):
     check("拖右端不会裁掉已有拍点",app.segs[1]["t0"]==3.2 and abs(app.segs[1]["dur"]-.44)<.001)
     app.undo()
     app.undo()
+    app.trim_cue(2,"end",6.7)  # 留出平移空间，Live 字幕不能推入下一句。
     app.select_cue(2)
     app.select_cue(3,4)
     original = app.project_data()
@@ -1819,6 +1821,124 @@ def verify_v041_boundaries(app):
         check("200 帧 29.97fps MKV 的区间导出保留最后一帧",len(frames)==200*160*90*4)
 
 
+def verify_workbench_workflow(app):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from pathlib import Path
+
+    print("\n[工作台流程] 播放、拖动、窄屏、预览编辑与恢复")
+    app.video.set("")
+    app.info = dict(w=640,h=360,fps=25.,dur=12.)
+    app.offset.set("0")
+    app.loop_line.set(False)
+    app.loop_region.set(False)
+    app.lyric.replace("1.0","end-1c","1 夜空 @主歌\n4 光影 @副歌\n7 窓辺")
+    app._cue_data = {}
+    app._cue_text = app.lyric.get("1.0","end-1c")
+    app.redraw_editor()
+    app.select_cue(1)
+    app.seek(4.5,select=False)
+    app._pv_playing = True
+    app.preview_toggle()
+    check("播放暂停保留所选字幕和播放头",app.selected_lines=={1} and app.playhead==4.5)
+    app.select_cue(3,locate=False)
+    check("选句和定位使用独立操作",app.selected_lines=={3} and app.playhead==4.5)
+    app.locate_cue()
+    check("定位本句精确到句首",app.playhead==7. and app.selected_lines=={3})
+
+    app.trim_cue(0,"end",3.)
+    app.snap = False
+    app.zoom.set(4)
+    app.start_sec = 0.
+    app._tl_redraw()
+    clip = next((l,r) for l,r,i in app.clips if i==0)
+    x = sum(clip)/2
+    y = (app.rule_h+app.audio_y)/2
+    app._tl_press(SimpleNamespace(x=x,y=y,state=0))
+    event = SimpleNamespace(x=x+2.4*app.pps,y=y,state=0)
+    app._tl_drag(event)
+    proposed = app.target
+    app._tl_release(event)
+    check("Live 拖动提示与落点相同，且碰到下句时停住",proposed==2. and app.segs[0]["t0"]==2.
+          and app.segs[0]["t0"]+app.segs[0]["dur"]==app.segs[1]["t0"])
+    app.snap = True
+    app.set_work_range(2.,5.)
+    app.show_range_export()
+    check("区间出片显示真实范围和帧数",app.export_region.get() and "75 帧" in app.export_summary.get())
+    app.show_export()
+    check("区间试导出后普通入口恢复整首",not app.export_region.get() and "300 帧" in app.export_summary.get())
+    app.export_win.withdraw()
+
+    app.select_cue(2)
+    panel = app.cue_panel
+    app.geometry("1060x700-2400-1800")
+    app.update()
+    app.body.sashpos(1,app.body.winfo_width()-300)
+    app.update()
+    check("窄屏仍能访问三个时间输入框，副歌优先显示切字",
+          all(entry.winfo_ismapped() and entry.winfo_rootx()+entry.winfo_width()<=
+              panel.winfo_rootx()+panel.winfo_width() for entry in panel.time_entries.values())
+          and panel.active_fields[0]=="cut_mode")
+    app.apply_cue_style(fields={"cut_mode":"逐字打点","rotation":"25"})
+    cue_id = app.cue_data()["2"]["id"]
+    resolved = G.prepare_segment(app.segs[1],app.style.get(),app.params())
+    ctx = G.R.Ctx(640,360,25.,app.font_path())
+    turned = G.Image.new("RGBA",(640,360))
+    flat = turned.copy()
+    G.R.draw_segment(turned,4.8,resolved,ctx)
+    resolved["params"].pop("rotation")
+    G.R.draw_segment(flat,4.8,resolved,ctx)
+    check("整句旋转真实改变渲染且保留透明边缘",turned.getbbox() and flat.getbbox()
+          and turned.tobytes()!=flat.tobytes() and turned.getpixel((0,0))[3]==0)
+    issues = app.project_issues()
+    check("出片检查标记缺少的拍点并可定位本句",
+          any(line==2 and kind=="逐字拍点" for line,_,kind,_ in issues))
+    app.locate_issue(2,4.)
+    check("出片检查跳转到对应字幕和时间",app.selected_lines=={2} and app.playhead==4.)
+    app.seek(4.65,select=False)
+    app.refresh_preview()
+    if app._box:
+        l,t,r,b = app._box
+        w,h = app.display_size()
+        x,y = l+(app.preview.winfo_width()-w)/2,t+(app.preview.winfo_height()-h)/2
+        app.drag_begin(SimpleNamespace(x=x,y=y))
+        app.drag_end(SimpleNamespace(x=x-5,y=y-5))
+    check("预览角点缩放只写回本句属性",int(app.cue_data()["2"]["fields"].get("size",0))>72
+          and app.cue_data()["2"]["fields"]["rotation"]=="25")
+    app.reorder_cue(1)
+    check("换序后字幕标识和逐句样式随正文移动",app.cue_data()["3"]["id"]==cue_id
+          and app.segs[2]["text"]=="光影" and app.cue_data()["3"]["fields"]["rotation"]=="25")
+    app.trim_cue(2,"end",9.)
+    app.copy_cues()
+    app.paste_cues(9.)
+    check("复制字幕创建新的标识",app.segs[-1]["t0"]==9. and app.segs[-1].get("cue_id")!=cue_id
+          and bool(app.segs[-1].get("cue_id")))
+
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path = Path(folder)/"project.json"
+        app.recovery_dir = Path(folder)
+        app.recovery_file = Path(folder)/"999999-old.json"
+        app._recovery_state = None
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=str(path)):
+            app.save_project(True)
+        original = path.read_bytes()
+        app.apply_cue_style(fields={"rotation":"45"})
+        dirty = app.project_data()
+        app.save_recovery()
+        previous = app.recovery_file
+        app.load_project(json.loads(original),None)
+        app.recovery_file = Path(folder)/"999999-current.json"
+        with patch.object(app,"recovery_owner_running",return_value=False), \
+             patch.object(G.messagebox,"askyesnocancel",return_value=True):
+            app.offer_recovery()
+        check("异常恢复还原未保存编辑，原工程文件保持原内容",app.project_data()==dirty
+              and app._saved is None and path.read_bytes()==original
+              and app.recovery_file.is_file() and not previous.exists())
+        app.save_project()
+        check("保存已恢复工程后清理快照",not app.recovery_file.exists())
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     print("=" * 62)
@@ -1877,7 +1997,8 @@ def main():
               ("逐句剪辑",lambda: verify_cue_editing(app)),
               ("风格复用",lambda: verify_style_reuse(app)),
               ("音乐同步",lambda: verify_music_sync(app)),
-              ("边界回归",lambda: verify_v041_boundaries(app))]
+              ("边界回归",lambda: verify_v041_boundaries(app)),
+              ("工作台流程",lambda: verify_workbench_workflow(app))]
     timings = []
     try:
         for name, fn in stages:

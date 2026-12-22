@@ -205,6 +205,10 @@ class TimelineMixin(MusicSyncMixin):
                 handles = (x1+3,x2-3) if x2-x1>=16 else (x1-3,x2+3)
                 for edge in handles:
                     c.create_line(edge,r+inset+4,edge,a-inset-4,fill=P.ACCENT)
+                for beat in s["params"].get("beats",[]):
+                    x = self._x(t+beat)
+                    if x1+4<x<x2-4:
+                        c.create_line(x,a-inset-9,x,a-inset-3,fill="#f3c47b")
             if clipped:
                 c.create_line(x1,r+inset,x2,r+inset,fill="#ff758c" if outside else "#ffbb77",width=2)
             elif x2-x1>12:
@@ -223,8 +227,8 @@ class TimelineMixin(MusicSyncMixin):
         c.create_text(g/2,(a+r)/2,text="T   字幕",fill=P.FG)
         c.create_text(g/2+10,(a+h)/2,text="音频",fill=P.FG)
         c.create_image(21,(a+h)/2,image=self.icons["align"])
-        c.create_line(0,0,0,h,fill=P.ACCENT,width=2,tags="cursor")
-        c.create_polygon(0,0,0,0,0,0,fill=P.ACCENT,tags="head")
+        c.create_line(0,0,0,h,fill="#f3c47b",width=2,tags="cursor")
+        c.create_polygon(0,0,0,0,0,0,fill="#f3c47b",tags="head")
         self.cursor(self.playhead)
 
     def cursor(self,t):
@@ -273,10 +277,12 @@ class TimelineMixin(MusicSyncMixin):
     def step_frame(self,delta):
         self.seek(self.playhead+delta/max(1,self.info["fps"]),select=False)
 
-    def select_cue(self,line,modifiers=0,*,focus_panel=True):
+    def select_cue(self,line,modifiers=0,*,focus_panel=True,locate=True):
         self.cue_panel.flush()
-        self.commit_edit()
-        self.preview_stop()
+        if self.commit_edit():
+            self._reparse()
+        if locate:
+            self.preview_stop()
         previous = set(self.selected_lines)
         if modifiers & 4:
             previous.symmetric_difference_update({line})
@@ -289,14 +295,29 @@ class TimelineMixin(MusicSyncMixin):
         else:
             previous = {line}
             self._selection_anchor = line
-        self._pv_paused_at = None
+        if locate:
+            self._pv_paused_at = None
+        elif self._pv_paused_at is None:
+            self._pv_paused_at = self.playhead
         self._jump_to(line if line in previous or not previous else min(previous))
         self.selected_lines = previous
         self._history_selection = set(previous)
         if focus_panel:
             self.settings_tab(1)
-        self.redraw_editor(update_line=False)
+        self.cur_idx = next((i for i,s in enumerate(self.segs) if s["_line"]==self._line),-1)
+        if self._pv_playing:
+            self._loop_range = self.loop_bounds()
+        else:
+            self.refresh_preview()
         self.refresh_cue_panel()
+        self.draw_rows(True)
+        self._tl_redraw()
+
+    def locate_cue(self):
+        segment = next((s for s in self.segs if s["_line"]==self._line
+                        and s["_line"] in self.selected_lines),None)
+        if segment is not None:
+            self.seek(segment["t0"],select=False)
 
     def timeline_hit(self,e):
         if not hasattr(self,"clips") or not self.rule_h<e.y<self.audio_y:
@@ -341,7 +362,7 @@ class TimelineMixin(MusicSyncMixin):
         else:
             line = self.segs[index]["_line"]
             if line not in self.selected_lines:
-                self.select_cue(line)
+                self.select_cue(line,locate=False)
             menu.add_command(label="更换风格",command=lambda:self.show_gallery(tuple(self.selected_lines)))
             menu.add_command(label="复制所选字幕",command=self.copy_cues)
             if len(self.selected_lines)==1:
@@ -405,13 +426,20 @@ class TimelineMixin(MusicSyncMixin):
                 near=self.onset(t,min(.12,10/self.pps))
                 if near is not None:
                     t=near
-                edges = [self.playhead]
+                edges = [self.playhead,*[m["time"] for m in self.song_markers],
+                         *(v for v in self.work_range if v is not None)]
                 for s in self.segs:
                     if s is not segment and s["_line"] not in self.selected_lines:
                         edges.extend((s["t0"],s["t0"]+s["dur"]))
                 closest = min(edges,key=lambda value:abs(value-t))
                 if abs(t-closest)*self.pps<=8:
                     t=closest
+            if kind=="move":
+                line = segment["_line"]
+                lines = self.selected_lines if line in self.selected_lines else {line}
+                t = segment["t0"]+self.cue_move_delta(i,t,lines)
+            else:
+                t = self.cue_trim_bounds(i,kind,t)
         self.target=max(0,t)
         self.cursor(self.target)
         if i is not None and abs(e.x-x)>3:
@@ -449,14 +477,16 @@ class TimelineMixin(MusicSyncMixin):
                 lines = self.selected_lines if line in self.selected_lines else {line}
                 self.move_cues(i,self.target,lines)
         elif i is not None:
-            self.select_cue(self.segs[i]["_line"],modifiers)
+            self.select_cue(self.segs[i]["_line"],modifiers,locate=False)
+            if self.was_playing:
+                self.preview_play(self._pv_paused_at)
         elif kind=="box" and abs(e.x-x)>3:
             lo,hi = sorted((x,e.x))
             lines = {self.segs[j]["_line"] for a,b,j in self.clips if a<=hi and b>=lo}
             if modifiers & 4:
                 lines |= self.selected_lines
             if lines:
-                self.select_cue(min(lines))
+                self.select_cue(min(lines),locate=False)
             self.selected_lines = lines
             self.refresh_cue_panel()
             self.draw_rows()
@@ -499,13 +529,26 @@ class TimelineMixin(MusicSyncMixin):
             return
         self.move_cues(i,t,{self.segs[i]["_line"]})
 
-    def move_cues(self, index, target, lines):
-        if self.beat_mode or self.offset_error:
-            return
+    def live_cue(self, segment):
+        if "visual" in segment:
+            return (segment["visual_style"]=="M"
+                    and segment["visual"].get("motion") in ("打字","大字"))
+        if segment.get("style"):
+            return segment["style"] in ("主歌","副歌")
+        return self.style.get()=="M" and self.motion.get() in ("打字","大字")
+
+    def cue_overlap(self,left,right):
+        if self.live_cue(left) or self.live_cue(right):
+            return 0.
+        try:
+            value = float(self.overlap.get() or .12)
+        except ValueError:
+            return .12
+        return max(0.,value) if math.isfinite(value) else .12
+
+    def cue_move_delta(self,index,target,lines):
         if not lines <= {s["_line"] for s in self.segs}:
-            self.status.set("所选歌词中有待点拍的句子")
-            return
-        self.preview_stop()
+            return 0.
         delta = target-self.segs[index]["t0"]
         lower,upper = -float("inf"),float("inf")
         limit = self.info["dur"] or float("inf")
@@ -517,13 +560,25 @@ class TimelineMixin(MusicSyncMixin):
             lower,upper = max(lower,min(0,minimum-t)),min(upper,max(0,limit-end))
             if i and self.segs[i-1]["_line"] not in lines:
                 before = self.segs[i-1]
-                lower = max(lower,min(0,before["t0"]+.04-t))
+                boundary = max(before["t0"]+.04,before["t0"]+before["dur"]-self.cue_overlap(before,s))
+                lower = max(lower,min(0,boundary-t))
             if i+1<len(self.segs) and self.segs[i+1]["_line"] not in lines:
-                upper = min(upper,max(0,self.segs[i+1]["t0"]-.04-t))
-        delta = round(max(lower,min(upper,delta)),3)
+                after = self.segs[i+1]
+                boundary = min(after["t0"]-.04-t,after["t0"]-end+self.cue_overlap(s,after))
+                upper = min(upper,max(0,boundary))
+        return round(max(lower,min(upper,delta)),3)
+
+    def move_cues(self, index, target, lines):
+        if self.beat_mode or self.offset_error:
+            return
+        if not lines <= {s["_line"] for s in self.segs}:
+            self.status.set("所选歌词中有待点拍的句子")
+            return
+        delta = self.cue_move_delta(index,target,lines)
         if not delta:
             self.cursor(self.playhead)
             return
+        self.preview_stop()
         self.commit_edit()
         data = self.cue_data()
         rows = {r["line"]:r for r in self.rows}
@@ -541,41 +596,61 @@ class TimelineMixin(MusicSyncMixin):
         data.setdefault(str(segment["_line"]),{}).setdefault("duration",segment["dur"])
 
     def finish_cue_timing(self,data,lines,primary):
+        for line in lines:
+            if self.lyric.get(f"{line}.0",f"{line}.end").strip():
+                self.identify_cue(data,line)
         self._cue_data = data
         self._cue_text = self.lyric.get("1.0","end-1c")
         self.selected_lines = set(lines)
         self.lyric.mark_set("insert",f"{primary}.0")
-        self._pv_paused_at = None
+        if self._pv_paused_at is None:
+            self._pv_paused_at = self.playhead
         self.commit_edit()
         self.redraw_editor()
 
-    def trim_cue(self,index,edge,target):
-        if self.beat_mode or self.offset_error:
-            return
-        self.preview_stop()
+    def cue_trim_bounds(self,index,edge,target):
         segment = self.segs[index]
-        line = segment["_line"]
-        r = next(r for r in self.rows if r["line"]==line)
         start,end = segment["t0"],segment["t0"]+segment["dur"]
         frame = 1/max(1,self.info["fps"])
-        beats = r["params"].get("beats",[])
-        suffix = r["suffix"]
+        beats = segment["params"].get("beats",[])
         if edge=="start":
             lo = min(start,max(0,self.offset_value()))
             if index:
                 previous = self.segs[index-1]
-                lo=max(lo,min(start,previous["t0"]+previous["dur"]))
+                lo = max(lo,min(start,max(previous["t0"]+.04,
+                            previous["t0"]+previous["dur"]-self.cue_overlap(previous,segment))))
             hi = min(end-frame,start+beats[0]-.001) if beats else end-frame
-            new = min(max(start,hi),max(lo,target))
+            return round(min(max(start,hi),max(lo,target)),3)
+        lo = start+max(frame,(beats[-1]+frame) if beats else 0)
+        hi = max(end,self.info["dur"] or float("inf"))
+        if index+1<len(self.segs):
+            after = self.segs[index+1]
+            hi = min(hi,max(end,after["t0"]+self.cue_overlap(segment,after)))
+        return round(max(min(lo,end),min(hi,target)),3)
+
+    def trim_cue(self,index,edge,target):
+        if self.beat_mode or self.offset_error:
+            return
+        segment = self.segs[index]
+        line = segment["_line"]
+        r = next(r for r in self.rows if r["line"]==line)
+        start,end = segment["t0"],segment["t0"]+segment["dur"]
+        new = self.cue_trim_bounds(index,edge,target)
+        suffix = r["suffix"]
+        if edge=="start":
+            if abs(new-start)<.0005:
+                self.refresh_cue_panel()
+                return
+            beats = r["params"].get("beats",[])
             if beats:
-                suffix=self.api.RE_BEATS.sub("",suffix)+self.api.beat_suffix([round(start+b-new,3) for b in beats])
-            start = round(new,3)
+                suffix = self.api.RE_BEATS.sub("",suffix)+self.api.beat_suffix([round(start+b-new,3) for b in beats])
+            start = new
         else:
-            lo = start+max(frame,(beats[-1]+frame) if beats else 0)
-            hi = max(end,self.info["dur"] or float("inf"))
-            if index+1<len(self.segs):
-                hi = min(hi,max(end,self.segs[index+1]["t0"]))
-            end = round(max(min(lo,end),min(hi,target)),3)
+            if abs(new-end)<.0005:
+                self.refresh_cue_panel()
+                return
+            end = new
+        self.preview_stop()
         self.commit_edit()
         data = self.cue_data()
         if index:
@@ -697,6 +772,7 @@ class TimelineMixin(MusicSyncMixin):
             state = self.cue_style(row)
             item = deepcopy({**data.get(str(line),{}),"duration":segment["dur"],
                              "fields":{key:state[key] for key in fields if key!="overlap"}})
+            item.pop("id",None)
             copied.append((round(segment["t0"]-first,3),row["text"],row["suffix"],item))
         self._copied_cues = copied
         self._copied_span = end-first
@@ -873,9 +949,11 @@ class TimelineMixin(MusicSyncMixin):
             self.commit_edit()
             line=self._line
             original = self.cue_data()
+            self.identify_cue(original,line)
             data = {str(int(k)+(int(k)>line)):v for k,v in original.items()}
             item = deepcopy(data.get(str(line),{}))
             right = deepcopy(item)
+            right.pop("id",None)
             if "duration" in item:
                 item["duration"] = round(t-s["t0"],3)
                 right["duration"] = round(s["t0"]+s["dur"]-t,3)

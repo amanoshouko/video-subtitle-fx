@@ -302,6 +302,8 @@ def parse_lyrics(text, overlap=0.12, default_dur=2.8,
         dur = row.get("duration",dur)
         body = body.replace("\\n", "\n")
         segment = dict(t0=round(t0+offset,3),dur=round(dur,3),params=params,text=body,style=style,_line=no)
+        if "cue_id" in row:
+            segment["cue_id"] = row["cue_id"]
         if "visual" in row:
             segment.update(visual=row["visual"],visual_style=row["visual_style"],visual_kana=row["visual_kana"])
         segs.append(segment)
@@ -927,6 +929,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._pv_starts = []
         self._pv_ptr = 0
         self._seg_starts = []
+        self._seg_ends = []
 
         self.cross_join = tk.BooleanVar(value=True)
         self.vertical = tk.BooleanVar(value=False)
@@ -938,6 +941,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.after(250, self._init_sash)
         self._bind_events()
         self.init_editor(SKILL, FONT_CHOICES, STYLE_LABELS, split_suffix)
+        if not quiet:
+            self.init_recovery()
         self._reparse()
         if self.segs:
             self.lyric.mark_set("insert", f'{self.segs[0]["_line"]}.0')
@@ -1295,6 +1300,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
     def on_close(self):
         if not self.can_leave():
             return
+        self.clear_recovery()
         # 播放先停
         try:
             self.preview_stop()
@@ -1495,6 +1501,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             item = data.get(str(r["line"]),{})
             if "duration" in item:
                 r["duration"] = item["duration"]
+            if "id" in item:
+                r["cue_id"] = item["id"]
             if style_bank.card_name(item) or item.get("fields"):
                 state = self.cue_style(r,item,base,profiles)
                 r.update(visual=style_bank.render_params(state,self.api),
@@ -1524,6 +1532,11 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.lyric_errors = errs
         self.segs = segs
         self._seg_starts = [s["t0"] for s in segs]
+        self._seg_ends = []
+        latest = -float("inf")
+        for s in segs:
+            latest = max(latest,s["t0"]+s["dur"])
+            self._seg_ends.append(latest)
         self._pv_segments = []
         self._pv_starts = []
         self.draw_rows()
@@ -1598,8 +1611,6 @@ class App(StudioMixin, EditorMixin, tk.Tk):
     def preview_toggle(self):
         if self._pv_playing:
             self.preview_stop()
-            if not self.loop_region.get():
-                self.select_time(self.playhead)
             self.refresh_preview()
         elif self._pv_paused_at is not None:
             # 从暂停的地方接着播（中途改字幕/改样式都算数，时间轴没动就行）
@@ -1867,7 +1878,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                 self._pv_ctx = R.Ctx(W,H,fps,font)
             # 只检查当前时间附近的句子，避免播放时每帧扫描整个字幕列表。
             end = bisect.bisect_right(self._pv_starts, t)
-            for sg in self._pv_segments[max(0, end - 8):end]:
+            begin = bisect.bisect_right(self._seg_ends,t,hi=end)
+            for sg in self._pv_segments[begin:end]:
                 if sg["t0"] <= t < sg["t0"] + sg["dur"]:
                     R.draw_segment(canvas, t, sg, self._pv_ctx)
             self.display_frame(bg,canvas)
@@ -1921,17 +1933,27 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         try:
             ctx=R.Ctx(w,h,fps,R.resolve_font(self.font_path()))
             canvas=Image.new("RGBA",(w,h))
+            selected = foreground = None
             end = bisect.bisect_right(self._seg_starts, t)
+            begin = bisect.bisect_right(self._seg_ends,t,hi=end)
             current_params = self.params()
-            for s in self.segs[max(0, end - 8):end]:
+            for s in self.segs[begin:end]:
                 if s["t0"]<=t<s["t0"]+s["dur"]:
                     resolved=prepare_segment(s,self.style.get(),current_params,kana=self.kana.get())
                     if resolved.get("missing"):
                         self.status.set(f"当前字体缺字 · {resolved['missing']}    请检查原文或整句字体")
                     elif resolved.get("readings"):
                         self.status.set("同字体转假名 · " + "、".join(resolved["readings"]))
-                    R.draw_segment(canvas,t,resolved,ctx)
-            self.display_frame(None if self.checker else self._bg(t),canvas)
+                    if self.selected_lines=={s["_line"]}:
+                        selected = Image.new("RGBA",(w,h))
+                        R.draw_segment(selected,t,resolved,ctx)
+                    elif selected is not None:
+                        if foreground is None:
+                            foreground = Image.new("RGBA",(w,h))
+                        R.draw_segment(foreground,t,resolved,ctx)
+                    else:
+                        R.draw_segment(canvas,t,resolved,ctx)
+            self.display_frame(None if self.checker else self._bg(t),canvas,selected,foreground)
         except Exception:
             self.status.set("预览出错，请在视图菜单查看日志")
             self.log("[预览出错]\n"+traceback.format_exc(limit=4))
@@ -1969,6 +1991,119 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         return img
 
     # ---------------- 出片
+    def export_bounds(self,region=False):
+        if region:
+            return self.range_bounds()
+        return (0.,self.info["dur"] or (self.segs[-1]["t0"]+self.segs[-1]["dur"]+.5 if self.segs else 0.))
+
+    def project_issues(self,region=False,*,sample_frames=False):
+        self._reparse()
+        bounds = self.export_bounds(region)
+        if not bounds:
+            return [(None,None,"时间范围","请先设置有效入点和出点")]
+        lo,hi = bounds
+        selected = [s for s in self.segs if not region or lo<s["t0"]+s["dur"] and s["t0"]<hi]
+        visible = {s["_line"] for s in selected}
+        issues = []
+        for problem in self.lyric_errors:
+            match = re.match(r"第 (\d+) 行",problem)
+            line = int(match[1]) if match else None
+            if not region or line is None or line in visible:
+                issues.append((line,None,"歌词与参数",problem))
+        params = self.params()
+        context = None
+        if sample_frames and self.font_path():
+            w,h = self.info["w"],self.info["h"]
+            context = R.Ctx(w,h,self.info["fps"],R.resolve_font(self.font_path()))
+        for s in selected:
+            line,t = s["_line"],s["t0"]
+            end = t+s["dur"]
+            if not region and (t<0 or end>hi+.001):
+                issues.append((line,t,"时间范围","字幕全部在片外" if end<=0 or t>=hi else "字幕跨越素材边界"))
+            resolved = prepare_segment(s,self.style.get(),params,kana=self.kana.get())
+            p = resolved["params"]
+            if resolved.get("missing"):
+                issues.append((line,t,"字体缺字",resolved["missing"]))
+            beats = p.get("beats",[])
+            if beats and (beats[-1]>=s["dur"] or any(a>=b for a,b in zip([0]+beats,beats))):
+                issues.append((line,t,"逐字拍点","拍点时间超出本句或顺序无效"))
+            if p.get("motion")=="大字" and p.get("cut_mode")=="逐字打点":
+                count = sum(not c.isspace() for c in resolved["text"])
+                if len(beats)!=max(0,count-1):
+                    issues.append((line,t,"逐字拍点",f"当前有 {len(beats)} 个拍点，应有 {max(0,count-1)} 个"))
+            sample_start,sample_end = max(t,lo),min(end,hi)
+            if context is not None and sample_end>sample_start:
+                boxes = []
+                for phase in (.25,.55,.82):
+                    stamp = sample_start+(sample_end-sample_start)*phase
+                    image = Image.new("RGBA",(context.w,context.h))
+                    R.draw_segment(image,stamp,resolved,context)
+                    box = image.getchannel("A").point(lambda v:255 if v>8 else 0).getbbox()
+                    if box:
+                        boxes.append((stamp,box))
+                if not boxes:
+                    issues.append((line,sample_start,"画面抽查","句内三个抽查帧均无字幕像素"))
+                else:
+                    for stamp,(x0,y0,x1,y1) in boxes:
+                        if min(x0,y0,context.w-x1,context.h-y1)<context.margin:
+                            issues.append((line,stamp,"画面抽查","字幕墨迹越过渲染安全边距"))
+                            break
+        active = []
+        for s in selected:
+            active = [a for a in active if a["t0"]+a["dur"]>max(lo,s["t0"])+.001]
+            if any(self.live_cue(a) or self.live_cue(s) for a in active):
+                issues.append((s["_line"],s["t0"],"Live 字幕重叠","与上句同时显示，建议修剪或移开"))
+            active.append(s)
+        return issues
+
+    def locate_issue(self,line,time):
+        if line is not None:
+            self.select_cue(line,locate=False)
+            if time is None:
+                cue = self.preview_cue()
+                time = cue["t0"] if cue else None
+        if time is not None:
+            self.seek(time,select=False)
+
+    def show_preflight(self,region=False,*,sample_frames=False):
+        self.cue_panel.flush()
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            issues = self.project_issues(region,sample_frames=sample_frames)
+        finally:
+            self.config(cursor="")
+        if getattr(self,"preflight_win",None) is not None and self.preflight_win.winfo_exists():
+            self.preflight_win.destroy()
+        win = self.preflight_win = tk.Toplevel(self)
+        win.title("出片检查 · "+("区间" if region else "整首"))
+        win.transient(self)
+        frame = ttk.Frame(win,padding=12)
+        frame.pack(fill="both",expand=True)
+        ttk.Label(frame,text=f"发现 {len(issues)} 个问题。选中条目可定位字幕。" if issues
+                  else "歌词、时间、字体和拍点检查通过。").pack(anchor="w",pady=(0,8))
+        if sample_frames:
+            ttk.Label(frame,text="已抽查每句三个时刻的透明度和安全边距。").pack(anchor="w",pady=(0,6))
+        else:
+            ttk.Button(frame,text="抽查画面",command=lambda:self.show_preflight(region,sample_frames=True)
+                       ).pack(anchor="w",pady=(0,6))
+        table = ttk.Treeview(frame,columns=("kind","line","detail"),show="headings",height=9)
+        for col,title,width in (("kind","问题",110),("line","原文行",65),("detail","详情",330)):
+            table.heading(col,text=title)
+            table.column(col,width=width)
+        scroll = ttk.Scrollbar(frame,command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right",fill="y")
+        table.pack(fill="both",expand=True)
+        for i,(line,time,kind,detail) in enumerate(issues):
+            table.insert("","end",iid=str(i),values=(kind,line or "",detail))
+        def locate(event):
+            if table.selection():
+                line,time,_,_ = issues[int(table.selection()[0])]
+                self.locate_issue(line,time)
+        table.bind("<<TreeviewSelect>>",locate)
+        win.bind("<Escape>",lambda event:win.destroy())
+
     def validate_only(self):
         self._reparse()
         if not self.segs:
@@ -2058,7 +2193,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             return
         self._reparse()
         use_region = self.export_region.get()
-        interval = self.range_bounds() if use_region else None
+        interval = self.export_bounds(True) if use_region else None
         if use_region and not interval:
             messagebox.showwarning("区间无效", "请在时间尺上拖出有效的入点和出点")
             return
@@ -2076,8 +2211,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             start,end = interval
             selected = [s for s in self.segs if s["t0"]<end and s["t0"]+s["dur"]>start]
         else:
-            start = 0.
-            end = self.info["dur"] or (self.segs[-1]["t0"]+self.segs[-1]["dur"]+.5)
+            start,end = self.export_bounds()
             selected = self.segs
         issues = []
         for seg in selected:

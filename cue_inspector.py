@@ -11,6 +11,7 @@ NUMERIC_FIELDS = {
     "size": ("字号", 8, 400), "pos_x": ("横向位置", 0, 1), "pos_y": ("纵向位置", 0, 1),
     "spacing": ("字距 %", 0, 35), "slant": ("倾斜 %", -30, 30),
     "leading": ("行距 %", 100, 220), "angle": ("斜排角度", -45, 45),
+    "rotation": ("整句旋转 °", -180, 180),
     "opacity": ("不透明度 %", 0, 100), "enter_dur": ("入场秒数", 0, 3600),
     "exit_dur": ("退场秒数", 0, 3600), "write_dur": ("每字秒数", .05, 3600),
     "hold_time": ("整句最短停留", 0, 60), "cursor_width": ("光标粗细 %", 0, 25),
@@ -24,12 +25,17 @@ SWITCHES = {
 }
 COLORS = {"ink": "文字颜色", "accent": "强调颜色", "shade": "边缘颜色"}
 FIELD_ORDER = (
-    "font_label","size","ink","thickness","pos_x","pos_y","vertical","arrangement","angle",
+    "font_label","size","ink","thickness","pos_x","pos_y","rotation","vertical","arrangement","angle",
     "spacing","leading","multiline","motion","enter_dur","exit_dur","out_motion",
     "hold_time","cursor_width","blink_hz","cut_mode","cut_interval","cut_fx",
     "cut_duration","glow_strength","glow_range","hand_style","write_on","write_dur",
     "natural","cross_join","texture","opacity","edge","shade","keyword","accent","kana","rule",
 )
+PRIORITY = {
+    "大字": ("cut_mode","cut_interval","cut_fx","cut_duration","glow_strength","glow_range"),
+    "打字": ("enter_dur","hold_time","cursor_width","blink_hz","out_motion"),
+    "手写": ("write_on","write_dur","natural","cross_join","hand_style","texture"),
+}
 
 
 class CueInspector(ttk.Frame):
@@ -43,6 +49,7 @@ class CueInspector(ttk.Frame):
         self.widgets = {}
         self.rows = {}
         self.labels = {}
+        self.field_reset = {}
         self.active_fields = ()
         choices = {
             "font_label": ("字体", tuple(name for name,_ in app.api.FONT_CHOICES)),
@@ -77,13 +84,18 @@ class CueInspector(ttk.Frame):
         self.share.pack(fill="x",pady=(0,4))
         self.beat = ttk.Button(self,text="逐字点拍本句",command=app.beat_current_chorus)
         self.times = ttk.Frame(self)
+        self.times.columnconfigure((1,3),weight=1)
         self.time_values = {}
-        for key,caption in (("start","开始 (秒)"),("end","结束 (秒)"),("duration","时长 (秒)")):
-            ttk.Label(self.times,text=caption).pack(side="left",padx=(0,2))
+        self.time_entries = {}
+        for i,(key,caption) in enumerate((("start","开始"),("end","结束"),("duration","时长 (秒)"))):
+            row,col = divmod(i,2)
+            ttk.Label(self.times,text=caption).grid(row=row,column=col*2,sticky="w",padx=(0,4),pady=2)
             value = self.time_values[key] = tk.StringVar(self)
-            entry = ttk.Entry(self.times,textvariable=value,width=7)
-            entry.pack(side="left",padx=(0,3))
+            entry = self.time_entries[key] = ttk.Entry(self.times,textvariable=value,width=7)
+            entry.grid(row=row,column=col*2+1,sticky="ew",padx=(0,5),pady=2)
             entry.bind("<Return>",lambda event,k=key:self.change_time(k))
+        self.locate = ttk.Button(self.times,text="定位本句",command=app.locate_cue)
+        self.locate.grid(row=1,column=2,columnspan=2,sticky="e",pady=2)
         self.fields = ttk.Frame(self)
         self.fields.pack(fill="x")
         for key in FIELD_ORDER:
@@ -110,6 +122,8 @@ class CueInspector(ttk.Frame):
             widget.bind("<Button-3>",lambda event,k=key:self.field_menu(event,k),add="+")
             self.labels[key] = ttk.Label(line,text=caption)
             self.labels[key].pack(side="left",padx=(0,5))
+            self.field_reset[key] = ttk.Button(line,text="↶",width=2,
+                command=lambda k=key:self.app.apply_cue_style(reset_key=k))
             widget.pack(side="right",fill="x",expand=True)
 
     def choose(self, event=None):
@@ -215,7 +229,7 @@ class CueInspector(ttk.Frame):
             self.card.set("")
             states = []
         else:
-            self.title.configure(text=f"第 {rows[0]['line']} 行 · {rows[0]['text'][:24]}" if len(rows)==1
+            self.title.configure(text=f"本句 · 第 {rows[0]['line']} 行 · {rows[0]['text'][:24]}" if len(rows)==1
                                  else f"已选 {len(rows)} 句")
             cards = set()
             for r in rows:
@@ -229,7 +243,10 @@ class CueInspector(ttk.Frame):
         section = style_bank.LIVE_SECTIONS.get(self.card.get())
         if self.shared:
             section = self.shared
-            self.title.configure(text=f"共享样式 · 盗作 Live {section}")
+            count = sum((style_bank.card_name(data.get(str(r["line"]),{}))==style_bank.LIVE_CARDS[section]
+                         or (not style_bank.card_name(data.get(str(r["line"]),{})) and r["style"]==section))
+                        for r in app.rows)
+            self.title.configure(text=f"共享样式 · 盗作 Live {section} · {count} 句")
             base = app.style_state()
             states = [{**base,**(app.live_profiles(base).get(section) or
                                  style_bank.patch(style_bank.LIVE_CARDS[section],app.api))}]
@@ -273,7 +290,9 @@ class CueInspector(ttk.Frame):
                 self.time_values[key].set(f"{value:.3f}")
         else:
             self.times.pack_forget()
-        visible = tuple(k for k in FIELD_ORDER if k in show)
+        mode = next(iter(motions)) if len(motions)==1 else None
+        priority = PRIORITY.get(mode,PRIORITY["手写"] if styles=={"D"} else ())
+        visible = tuple(k for k in dict.fromkeys((*priority,*FIELD_ORDER)) if k in show)
         if visible != self.active_fields:
             for k in self.active_fields:
                 self.rows[k].pack_forget()
@@ -281,6 +300,11 @@ class CueInspector(ttk.Frame):
                 self.rows[k].pack(fill="x",pady=2)
             self.active_fields = visible
         for key in visible:
+            reset = self.field_reset[key]
+            if not self.shared and any(key in data.get(str(line),{}).get("fields",{}) for line in lines):
+                reset.pack(side="right",before=self.widgets[key])
+            else:
+                reset.pack_forget()
             if self.pending and self.pending[:2] == (key,self.lines):
                 continue
             values = [state[key] for state in states]

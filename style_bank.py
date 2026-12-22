@@ -7,7 +7,7 @@ LIVE_DEFAULTS = dict(hold_time="0.32", cursor_width="10", blink_hz="1.09",
                      cut_duration="0.12", glow_strength="48", glow_range="40")
 CUT_MODES = ("整句均分","固定间隔","逐字打点")
 CUT_EFFECTS = ("硬切","闪现","淡入","冲击放大")
-DEFAULTS = dict(arrangement="横排", angle="-12", leading="123", motion="书写",
+DEFAULTS = dict(arrangement="横排", angle="-12", rotation="0", leading="123", motion="书写",
                 out_motion="淡出", keyword="", collection="", multiline=False, **LIVE_DEFAULTS)
 LAYOUTS = ("横排","竖排","斜排","自由")
 MOTIONS = ("静态","淡入","逐字","书写","滑入","弹入","光尘")
@@ -20,7 +20,7 @@ TEXTURES = ("清墨","干笔","柔光","颗粒")
 # 选择性粘贴使用界面字段，沿用现有预设文件和工程参数。
 STYLE_GROUPS = {
     "字体与字形": ("font_label","size","thickness","spacing","kana"),
-    "位置与排版": ("pos_x","pos_y","vertical","arrangement","angle","slant","leading","multiline"),
+    "位置与排版": ("pos_x","pos_y","rotation","vertical","arrangement","angle","slant","leading","multiline"),
     "颜色与边缘": ("ink","accent","opacity","edge","shade"),
     "入场与退场": ("motion","out_motion","enter_dur","exit_dur","hold_time","cursor_width",
                   "blink_hz","cut_mode","cut_interval","cut_fx","cut_duration"),
@@ -161,7 +161,7 @@ def live_params(section,api):
 def render_params(state,api):
     def number(key,default,low,high):
         try:
-            v = float(state[key])
+            v = float(state.get(key,default))
             if math.isfinite(v):
                 return min(high,max(low,v))
         except (ValueError,TypeError):
@@ -184,6 +184,9 @@ def render_params(state,api):
                 layout=state["arrangement"],angle=number("angle",-12,-45,45),
                 leading=number("leading",123,100,220)/100,keyword=state["keyword"],
                 out_motion=state["out_motion"],multiline=state["multiline"])
+    rotation = number("rotation",0,-180,180)
+    if rotation:
+        params["rotation"] = rotation
     # 不给旧 B 斜排塞入组合排版的默认倾角。
     if style in ("A","B","C"):
         params.pop("angle")
