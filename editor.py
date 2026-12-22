@@ -51,6 +51,8 @@ class EditorMixin:
         self._live_profiles = {}
         self._cue_data = {}
         self._cue_text = self.lyric.get("1.0","end-1c")
+        self._cue_mark_lines = set()
+        self._cue_mark_text = self._cue_text
         self.selected_lines = set()
         self._history_selection = set()
         self._last = self.snapshot()
@@ -96,16 +98,45 @@ class EditorMixin:
             v.set(str(params.get(k,"")))
         self.refresh_cue_panel()
 
+    def track_cue_lines(self, text):
+        # Gravity keeps the anchors around the original lyric if an identical
+        # line is inserted at either boundary.
+        lines = set(self._cue_data)
+        if text==self._cue_mark_text and lines==self._cue_mark_lines:
+            return
+        for line in self._cue_mark_lines-lines:
+            self.lyric.mark_unset(f"cue_start_{line}",f"cue_end_{line}")
+        for line in lines:
+            for edge,index,gravity in (("start","0","right"),("end","end","left")):
+                name = f"cue_{edge}_{line}"
+                self.lyric.mark_set(name,f"{line}.{index}")
+                self.lyric.mark_gravity(name,gravity)
+        self._cue_mark_lines = lines
+        self._cue_mark_text = text
+
     def cue_data(self):
         text = self.lyric.get("1.0","end-1c")
         if text != self._cue_text and self._cue_data:
             old, new = self._cue_text.split("\n"), text.split("\n")
             remapped = {}
+            claimed = set()
+            anchored = {}
+            for line in self._cue_data.keys() & self._cue_mark_lines:
+                start = self.lyric.index(f"cue_start_{line}")
+                end = self.lyric.index(f"cue_end_{line}")
+                target = start.split(".")[0]
+                if (target==end.split(".")[0] and self.lyric.compare(start,"<",end)
+                        and self.api.scan_lyric_lines(new[int(target)-1])):
+                    anchored.setdefault(target,[]).append(line)
+                    claimed.add(line)
+            for target,lines in anchored.items():
+                if len(lines)==1:
+                    remapped[target] = self._cue_data[lines[0]]
             old_times = [self.api.match_time(line)[0] for line in old]
             new_times = [self.api.match_time(line)[0] for line in new]
             old_counts, new_counts = Counter(old_times), Counter(new_times)
+            old_lines, new_lines = Counter(old), Counter(new)
             for op, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
-                # One-to-one replacements include time, text and legacy tag edits.
                 if op == "equal" or (op == "replace" and b-a == d-c == 1):
                     pairs = zip(range(a,b),range(c,d))
                 else:
@@ -115,13 +146,17 @@ class EditorMixin:
                     pairs = ((i,by_time[old_times[i]]) for i in range(a,b)
                              if old_counts[old_times[i]]==1 and old_times[i] in by_time)
                 for source, target in pairs:
-                    if str(source+1) in self._cue_data and self.api.scan_lyric_lines(new[target]):
-                        remapped[str(target+1)] = self._cue_data[str(source+1)]
+                    source_key,target_key = str(source+1),str(target+1)
+                    ambiguous = op=="equal" and (old_lines[old[source]]>1 or new_lines[new[target]]>1)
+                    if (source_key in self._cue_data and source_key not in claimed and target_key not in remapped
+                            and not ambiguous and self.api.scan_lyric_lines(new[target])):
+                        remapped[target_key] = self._cue_data[source_key]
             lost = len(self._cue_data)-len(remapped)
             self._cue_data = remapped
             if lost:
                 self.log(f"原文编辑后有 {lost} 句的逐句设置无法匹配。可撤销后使用逐句列表编辑。")
         self._cue_text = text
+        self.track_cue_lines(text)
         return self._cue_data
 
     def cue_style(self, row, data=None, base=None, profiles=None):
