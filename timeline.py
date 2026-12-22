@@ -4,9 +4,10 @@ from copy import deepcopy
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import simpledialog, ttk
+from tkinter import messagebox, simpledialog, ttk
 import numpy as np
 from PIL import Image,ImageDraw,ImageTk
+from music_sync import MusicSyncMixin
 from theme import Palette as P
 
 
@@ -31,7 +32,7 @@ def peaks(ffmpeg,path,flags,cancel):
             return wave/max(1,wave.max())
 
 
-class TimelineMixin:
+class TimelineMixin(MusicSyncMixin):
     start_sec=0.
     wave=None
     wave_cancel=None
@@ -48,6 +49,7 @@ class TimelineMixin:
         self.snap=False
         self.snap_btn=button(f,"吸附",self.toggle_snap,"snap")
         button(f,"自动对齐",self.align_clip,"align")
+        self.build_music_tools(f)
         button(f,"",lambda:self.zoom_by(1),"plus","right")
         self.zoom=tk.DoubleVar(value=4)
         ttk.Scale(f,from_=0,to=8,length=145,variable=self.zoom,command=self.change_zoom).pack(side="right")
@@ -66,6 +68,9 @@ class TimelineMixin:
         self.timeline.bind("<Escape>",self.cancel_timeline_drag)
         self.timeline.bind("<Motion>",self.timeline_hover)
         self.timeline.bind("<Button-3>",self.timeline_menu)
+        self.timeline.bind("<KeyPress-i>",lambda e:self.set_range_point(0))
+        self.timeline.bind("<KeyPress-o>",lambda e:self.set_range_point(1))
+        self.timeline.bind("<KeyPress-m>",lambda e:self.ask_marker())
 
     def stop_wave(self):
         if self.wave_cancel:
@@ -104,7 +109,8 @@ class TimelineMixin:
         return 2**(8-self.zoom.get())
 
     def duration(self):
-        return max(self.info["dur"],max((s["t0"]+s["dur"] for s in self.segs),default=0),.1)
+        return max(self.info["dur"],max((s["t0"]+s["dur"] for s in self.segs),default=0),
+                   max((m["time"] for m in self.song_markers),default=0),self.work_range[1] or 0,.1)
 
     def scroll_track(self,kind,n,unit=None):
         delta=self.span*(.8 if unit=="pages" else .08)
@@ -143,7 +149,7 @@ class TimelineMixin:
         self.scroll.set(start/d,min(1,(start+self.span)/d))
         g=self.gutter
         c.delete("all")
-        self.rule_h=r=min(41,h//4)
+        self.rule_h=r=min(43,max(31,h//4))
         self.audio_y=a=(h+r)//2
         c.create_rectangle(g,a,w,h,fill="#222232",width=0)
         if self.wave is not None:
@@ -160,17 +166,19 @@ class TimelineMixin:
             c.create_image(g,a,anchor="nw",image=self._wave_image)
         else:
             c.create_text(g+16,(a+h)/2,text=self.wave_msg,anchor="w",fill=P.FG_DIM)
+        self.draw_music_ruler(c,w)
         tick=next((p for p in (.1,.2,.5,1,2,5,10,15,30,60,120) if p*self.pps>=72),120)
         for n in range(int(start/tick),int((start+self.span)/tick)+1):
             x=self._x(n*tick)
             stamp=self.api.fmt_mmss(n*tick)
-            c.create_text(x+2,10,text=stamp if tick<1 else stamp.split(".")[0],
+            c.create_text(x+2,25,text=stamp if tick<1 else stamp.split(".")[0],
                           fill=P.FG,anchor="w",font=("Consolas",-13))
             for j in range(10):
                 xx=x+j*tick*self.pps/10
                 c.create_line(xx,r-(12 if j==0 else 7 if j==5 else 4),xx,r,fill="#727384")
         self.clips=[]
         self.drawn_line=getattr(self,"_line",None)
+        project_style,project_motion = self.style.get(),self.motion.get()
         for i,s in enumerate(self.segs):
             t=s["t0"]
             end=t+s["dur"]
@@ -184,6 +192,12 @@ class TimelineMixin:
             outside=t+s["dur"]<=0 or (dur and t>=dur)
             clipped=t<0 or (dur and t+s["dur"]>dur)
             color="#662f45" if outside else "#574236" if clipped else "#2d2e38"
+            visual = s.get("visual",{})
+            style = s.get("visual_style",s.get("style") or project_style)
+            motion = visual.get("motion",project_motion if s.get("style") is None else "")
+            category = ("副歌","#c98d57") if style=="副歌" or motion=="大字" else (
+                       ("主歌","#68a6a5") if style=="主歌" or motion=="打字" else
+                       ("手写","#967abb") if style=="D" else ("排版","#77869d"))
             inset=max(3,(a-r)*.16)
             c.create_rectangle(x1,r+inset,x2,a-inset,fill="#443961" if hot else color,
                                outline=P.ACCENT if hot else "#444550",width=2 if hot else 1)
@@ -193,9 +207,13 @@ class TimelineMixin:
                     c.create_line(edge,r+inset+4,edge,a-inset-4,fill=P.ACCENT)
             if clipped:
                 c.create_line(x1,r+inset,x2,r+inset,fill="#ff758c" if outside else "#ffbb77",width=2)
+            elif x2-x1>12:
+                c.create_line(x1+1,a-inset-2,x2-1,a-inset-2,fill=category[1],width=2)
             count=int((x2-x1-16)//15)
             if count>0:
                 txt=s["text"].replace("\n"," ")
+                if count>=12:
+                    txt=category[0]+" · "+txt
                 txt=txt if len(txt)<=count else txt[:count-1]+"…"
                 c.create_text(x1+9,(a+r)/2,text=txt,anchor="w",font=("Microsoft YaHei UI",-14),fill=P.FG)
         c.create_rectangle(0,0,g,h,fill=P.BG,width=0)
@@ -306,12 +324,20 @@ class TimelineMixin:
         self.timeline.focus_set()
         index,_ = self.timeline_hit(event)
         menu = tk.Menu(self,tearoff=False)
-        if index is None:
+        marker = self.marker_at(event.x,event.y)
+        if marker:
+            time = marker["time"]
+            menu.add_command(label="重命名段落…",command=lambda:self.ask_marker(time,marker["label"]))
+            menu.add_command(label="删除段落标记",command=lambda:self.delete_marker(time))
+        elif index is None:
             point = self._tl_at(event.x)
             menu.add_command(label=f"在 {self.api.fmt_mmss(point)} 添加字幕",
                              command=lambda:self.insert_at_playhead(point))
             if getattr(self,"_copied_cues",None):
                 menu.add_command(label="在此粘贴字幕",command=lambda:self.paste_cues(point))
+            menu.add_command(label="在此添加段落标记…",command=lambda:self.ask_marker(point))
+            menu.add_command(label="设为入点",command=lambda:self.set_work_range(point,self.work_range[1]))
+            menu.add_command(label="设为出点",command=lambda:self.set_work_range(self.work_range[0],point))
         else:
             line = self.segs[index]["_line"]
             if line not in self.selected_lines:
@@ -323,6 +349,9 @@ class TimelineMixin:
             if getattr(self,"_copied_cue_style",None):
                 menu.add_command(label="粘贴样式",command=self.paste_cue_style)
                 menu.add_command(label="选择性粘贴样式",command=self.paste_cue_style_parts)
+            if getattr(self,"_copied_cues",None):
+                menu.add_command(label="将整段样式应用到所选",command=self.paste_chorus_styles)
+                menu.add_command(label="将相对时间应用到所选",command=self.paste_chorus_timing)
             menu.add_command(label="删除所选字幕",command=self.delete_cues)
         menu.tk_popup(event.x_root,event.y_root)
 
@@ -341,6 +370,9 @@ class TimelineMixin:
         self.preview_stop()
         self._reparse()
         i,kind = self.timeline_hit(e)
+        if e.y<=self.rule_h:
+            kind = "ruler"
+        self.gesture_marker = self.marker_at(e.x,e.y)
         self.gesture=e.x,i,kind,getattr(e,"state",0)
         self.gesture_text=self.lyric.get("1.0","end-1c")
         self._tl_drag(e)
@@ -354,6 +386,12 @@ class TimelineMixin:
             self.cursor(self.playhead)
             return
         self.timeline.delete("drag_box")
+        if kind=="ruler" and abs(e.x-x)>3:
+            lo,hi = sorted((self.frame_time(self._tl_at(x)),self.frame_time(self._tl_at(e.x))))
+            self.timeline.create_rectangle(self._x(lo),20,self._x(hi),self.rule_h-1,
+                                           fill="#31505c",outline="#6baabf",tags="drag_box")
+            self.cursor(hi)
+            return
         if kind=="box" and abs(e.x-x)>3:
             self.timeline.create_rectangle(x,self.rule_h,e.x,self.audio_y,
                                            outline=P.ACCENT,dash=(3,2),tags="drag_box")
@@ -399,7 +437,11 @@ class TimelineMixin:
         x,i,kind,modifiers=self.gesture
         self.gesture=None
         self.timeline.delete("drag_box")
-        if i is not None and abs(e.x-x)>3:
+        if kind=="ruler" and abs(e.x-x)>3:
+            self.set_work_range(*sorted((self._tl_at(x),self._tl_at(e.x))))
+        elif kind=="ruler" and self.gesture_marker:
+            self.seek(self.gesture_marker["time"],select=False)
+        elif i is not None and abs(e.x-x)>3:
             line = self.segs[i]["_line"]
             if kind in ("start","end"):
                 self.trim_cue(i,kind,self.target)
@@ -623,18 +665,63 @@ class TimelineMixin:
         if not selected or len(selected)!=len(self.selected_lines):
             self.status.set("请选中已定时的字幕再复制")
             return "break"
-        rows = {r["line"]:r for r in self.rows}
-        data = self.cue_data()
         first = selected[0]["t0"]
-        self._copied_cues = [
-            (round(segment["t0"]-first,3),rows[segment["_line"]]["text"],rows[segment["_line"]]["suffix"],
-             deepcopy({**data.get(str(segment["_line"]),{}),"duration":segment["dur"]}))
-            for segment in selected
-        ]
-        self.status.set(f"已复制 {len(selected)} 句，可在时间轴空白处粘贴")
+        end = max(s["t0"]+s["dur"] for s in selected)
+        self.copy_music_cues(selected,first,end)
         return "break"
 
-    def paste_cues(self,point=None):
+    def copy_range_cues(self):
+        if self.beat_mode:
+            return
+        self.cue_panel.flush()
+        self._reparse()
+        bounds = self.range_bounds()
+        if not bounds:
+            return
+        first,end = bounds
+        complete = [s for s in self.segs if s["t0"]>=first-.0005 and s["t0"]+s["dur"]<=end+.0005]
+        if not complete:
+            self.status.set("区间内没有完整字幕，可调整区间边界")
+            return
+        self.copy_music_cues(complete,first,end)
+
+    def copy_music_cues(self,selected,first,end):
+        from editor import STYLE_KEYS
+        rows = {r["line"]:r for r in self.rows}
+        data = self.cue_data()
+        fields = STYLE_KEYS+("ink","accent")
+        copied = []
+        for segment in selected:
+            line = segment["_line"]
+            row = rows[line]
+            state = self.cue_style(row)
+            item = deepcopy({**data.get(str(line),{}),"duration":segment["dur"],
+                             "fields":{key:state[key] for key in fields if key!="overlap"}})
+            copied.append((round(segment["t0"]-first,3),row["text"],row["suffix"],item))
+        self._copied_cues = copied
+        self._copied_span = end-first
+        self.status.set(f"已复制 {len(selected)} 句，可在时间轴空白处粘贴")
+
+    def fit_paste_range(self):
+        bounds = self.range_bounds()
+        span = getattr(self,"_copied_span",0)
+        if not bounds or not span:
+            self.status.set("先复制已定时的字幕，再选目标区间")
+            return
+        start,end = bounds
+        ratio = (end-start)/span
+        copied = self._copied_cues
+        first = start+copied[0][0]*ratio
+        last = start+max(delta+item["duration"] for delta,_,_,item in copied)*ratio
+        beats = [beat for _,_,suffix,_ in copied for beat in self.split_suffix("句"+suffix)[3].get("beats",[])]
+        note = f"逐字拍点也会缩放，如 {beats[0]:.3f} 秒 → {beats[0]*ratio:.3f} 秒。" if beats else ""
+        fmt = self.api.fmt_mmss
+        if messagebox.askyesno("拉伸并粘贴到区间",
+                               f"{len(copied)} 句，{span:.2f} 秒 → {end-start:.2f} 秒\n"
+                               f"字幕起止 {fmt(first)} – {fmt(last)}\n{note}",parent=self):
+            return self.paste_cues(start,ratio=ratio)
+
+    def paste_cues(self,point=None,*,ratio=1.):
         copied = getattr(self,"_copied_cues",None)
         if self.beat_mode or not copied:
             return "break"
@@ -646,6 +733,24 @@ class TimelineMixin:
         if self.offset_error or target<offset or target<0:
             self.status.set("当前位置无法粘贴字幕")
             return "break"
+        if ratio!=1:
+            scaled = []
+            for delta,body,suffix,item in copied:
+                begin = round(delta*ratio,3)
+                duration = round((delta+item["duration"])*ratio,3)-begin
+                beats = self.split_suffix("句"+suffix)[3].get("beats",[])
+                taps = [round(b*ratio,3) for b in beats]
+                if (duration<.001 or any(a>=b for a,b in zip([0]+taps,taps))
+                        or taps and taps[-1]>=duration):
+                    self.status.set("区间太短，部分字幕或拍点没有可用时长")
+                    return "break"
+                if taps:
+                    suffix = self.api.RE_BEATS.sub("",suffix)+self.api.beat_suffix(taps)
+                scaled.append((begin,body,suffix,dict(item,duration=round(duration,3))))
+            if any(a[0]>=b[0] for a,b in zip(scaled,scaled[1:])):
+                self.status.set("区间太短，拉伸后的句首重合")
+                return "break"
+            copied = scaled
         end = max(round(target+delta+item["duration"],3) for delta,_,_,item in copied)
         limit = self.info["dur"]
         if ((limit and end>limit) or
@@ -672,6 +777,63 @@ class TimelineMixin:
         self.finish_cue_timing(remapped,lines,line)
         self.status.set(f"已粘贴 {len(lines)} 句")
         return "break"
+
+    def chorus_targets(self):
+        self.cue_panel.flush()
+        self._reparse()
+        copied = getattr(self,"_copied_cues",None)
+        cues = [s for s in self.segs if s["_line"] in self.selected_lines]
+        if not copied or len(cues)!=len(self.selected_lines) or len(copied)!=len(cues):
+            self.status.set("请选中与复制段落句数相同的已定时字幕")
+            return None,None
+        return copied,cues
+
+    def paste_chorus_styles(self):
+        if self.beat_mode:
+            return
+        copied,cues = self.chorus_targets()
+        if not copied:
+            return
+        fields = {s["_line"]:original[3]["fields"] for s,original in zip(cues,copied)}
+        self.apply_cue_style(per_line=fields,lines=fields.keys())
+        self.status.set(f"已套用 {len(fields)} 句的样式")
+
+    def paste_chorus_timing(self):
+        if self.beat_mode or self.offset_error:
+            return
+        self.preview_stop()
+        copied,cues = self.chorus_targets()
+        if not copied or self.offset_error:
+            return
+        origin = cues[0]["t0"]-copied[0][0]
+        offset = self.offset_value()
+        limit = self.info["dur"]
+        changes = []
+        other = [s for s in self.segs if s["_line"] not in self.selected_lines]
+        for s,(delta,_,_,item) in zip(cues,copied):
+            begin = round(origin+delta,3)
+            duration = item["duration"]
+            end = begin+duration
+            beats = s["params"].get("beats",[])
+            if begin<max(0.,offset) or limit and end>limit+1e-6 or beats and beats[-1]>=duration:
+                self.status.set("目标时段越界或短于已有逐字拍点")
+                return
+            if any(n["t0"]<end-.0005 and n["t0"]+n["dur"]>begin+.0005 for n in other):
+                self.status.set("目标时间与未选字幕重叠")
+                return
+            changes.append((s["_line"],begin-offset,duration))
+        self.commit_edit()
+        data = self.cue_data()
+        by_line = {r["line"]:r for r in self.rows}
+        for previous,current in zip(self.segs,self.segs[1:]):
+            if current["_line"] in self.selected_lines and previous["_line"] not in self.selected_lines:
+                self.keep_duration(data,previous)
+        for line,start,duration in changes:
+            r = by_line[line]
+            self.set_line_time(line,round(start,3),r["text"],r["suffix"])
+            data.setdefault(str(line),{})["duration"] = duration
+        self.finish_cue_timing(data,self.selected_lines,cues[0]["_line"])
+        self.status.set(f"已对齐 {len(changes)} 句的相对时间")
 
     def split_clip(self):
         if self.beat_mode or len(self.selected_lines)>1:
