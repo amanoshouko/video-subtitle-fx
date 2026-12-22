@@ -1,7 +1,7 @@
 """字幕工作台。编辑命令在 editor，音视频与出片由 gui 提供。"""
 import math
 import tkinter as tk
-from tkinter import simpledialog, ttk
+from tkinter import font as tkfont, simpledialog, ttk
 from PIL import Image, ImageDraw, ImageTk
 import theme
 import style_bank
@@ -196,7 +196,7 @@ class StudioMixin(TimelineMixin):
         w,h=self.body.winfo_width(),self.vpane.winfo_height()
         if w<100 or self.focus_view:
             return
-        self.body.sashpos(0,max(230,int(w*.21)))
+        self.body.sashpos(0,max(190,int(w*.19)))
         self.body.sashpos(1,w-max(312,int(w*.235)))
         self.vpane.sashpos(0,h-max(180,int(h*.29)))
         if bool(self.position_frame.winfo_manager()) != (h>=895):
@@ -227,10 +227,15 @@ class StudioMixin(TimelineMixin):
         button(top,"",self.undo,"undo")
         button(top,"",self.redo,"redo")
         button(top,"导出",self.show_export,"export","right",True)
-        self.title_btn=button(top,"",self.open_project,textvariable=self.project_title)
-        self.title_btn.pack_forget()
-        self.title_btn.place(relx=.52,rely=.5,anchor="center",relwidth=.19)
         button(top,"选择视频",self.pick_video,side="right")
+        project = tk.Menu(top,tearoff=0,bg=P.CARD_HI,fg=P.FG,activebackground=P.ACCENT_D,
+                          activeforeground=P.FG,font=FONT)
+        project.add_command(label="打开工程…",command=self.open_project,accelerator="Ctrl+O")
+        project.add_command(label="保存工程",command=self.save_project,accelerator="Ctrl+S")
+        project.add_command(label="另存为…",command=lambda:self.save_project(True),accelerator="Ctrl+Shift+S")
+        self.title_btn=ttk.Menubutton(top,textvariable=self.project_title,menu=project,
+                                      style="Project.TMenubutton",width=19)
+        self.title_btn.pack(anchor="center",fill="none")
 
     def _tabs(self,parent,names,callback):
         f=row(parent,10)
@@ -301,6 +306,9 @@ class StudioMixin(TimelineMixin):
         self.list_frame.grid(row=0,column=0,sticky="nsew")
         self.listing=c=tk.Canvas(self.list_frame,width=1,height=1,bg=P.BG,highlightthickness=0,
                                  cursor="hand2",yscrollincrement=12)
+        self.cue_row_height=56
+        self.list_font=tkfont.Font(root=self,family=FONT[0],size=-15)
+        self.list_metadata_font=tkfont.Font(root=self,family=MONO[0],size=-13)
         bar=ttk.Scrollbar(self.list_frame,command=c.yview)
         c.configure(yscrollcommand=bar.set)
         c.pack(side="left",expand=True,fill="both")
@@ -335,40 +343,55 @@ class StudioMixin(TimelineMixin):
         c.delete("all")
         query=self.filter.get().casefold()
         self.filtered=[r for r in self.rows if query in r["text"].casefold()]
-        total=58*len(self.filtered)
+        height=self.cue_row_height=46 if 1<c.winfo_height()<485 else 56
+        total=height*len(self.filtered)
         c.configure(scrollregion=(0,0,w,total))
         if not total:
             c.create_text(18,24,anchor="w",text="没有匹配的歌词" if query else "点击 + 添加歌词",fill=P.FG_DIM,font=FONT)
         offset=self.offset_value()
         for i,r in enumerate(self.filtered):
-            y=i*58
+            y=i*height
             hot=r["line"] in getattr(self,"selected_lines",())
             if hot:
-                c.create_rectangle(0,y,w,y+58,fill=SELECT,width=0)
-                c.create_rectangle(0,y,4,y+58,fill=P.ACCENT,width=0)
-                if follow and (y<c.canvasy(0) or y+58>c.canvasy(c.winfo_height())):
-                    c.yview_moveto(max(0,y-58)/total)
+                c.create_rectangle(0,y,w,y+height,fill=SELECT,width=0)
+                c.create_rectangle(0,y,4,y+height,fill=P.ACCENT,width=0)
+                if follow and (y<c.canvasy(0) or y+height>c.canvasy(c.winfo_height())):
+                    c.yview_moveto(max(0,y-height)/total)
             t=r["t0"]
             stamp="待点拍"
             if t is not None:
                 t+=offset
                 stamp=("−" if t<0 else "")+self.api.fmt_mmss(abs(t))
-            c.create_text(18,y+16,text=stamp,
-                          anchor="w",font=MONO,fill=P.ACCENT if hot else P.FG_DIM)
+            c.create_text(14,y+13,text=stamp,
+                          anchor="w",font=self.list_metadata_font,fill=P.ACCENT if hot else P.FG_DIM)
             entry = self._cue_data.get(str(r["line"]),{}) if hasattr(self,"_cue_data") else {}
             card = entry.get("preset_name") or style_bank.card_name(entry)
             mark = card or r["style"]
-            if mark and mark!="D":
-                c.create_text(w-12,y+16,text=mark,fill=P.ACCENT,font=MONO,anchor="e")
-            text=r["text"]
-            limit=max(3,(w-24)//16)
-            if len(text)>limit:
-                text=text[:limit-1]+"…"
-            c.create_text(18,y+38,text=text,anchor="w",fill=P.FG,font=(FONT[0],-16))
-            c.create_line(12,y+57,w-4,y+57,fill=P.BORDER)
+            available=w-39-self.list_metadata_font.measure(stamp)
+            if mark and mark!="D" and available>18:
+                c.create_text(w-12,y+13,text=self.fit_caption(mark,self.list_metadata_font,available),
+                              fill=P.ACCENT,font=self.list_metadata_font,anchor="e")
+            text=self.fit_caption(r["text"].replace("\\n"," "),self.list_font,w-26)
+            c.create_text(14,y+height-14,text=text,anchor="w",fill=P.FG,font=self.list_font)
+            c.create_line(12,y+height-1,w-4,y+height-1,fill=P.BORDER)
+
+    @staticmethod
+    def fit_caption(text,font,width):
+        if width<font.measure("…"):
+            return ""
+        if font.measure(text)<=width:
+            return text
+        left,right=0,len(text)
+        while left<right:
+            middle=(left+right+1)//2
+            if font.measure(text[:middle]+"…")<=width:
+                left=middle
+            else:
+                right=middle-1
+        return text[:left]+"…"
 
     def pick_row(self,e,edit=False):
-        i=int(self.listing.canvasy(e.y)//58)
+        i=int(self.listing.canvasy(e.y)//self.cue_row_height)
         if self.beat_mode or not 0<=i<len(self.filtered):
             return
         self.listing.focus_set()
@@ -385,9 +408,9 @@ class StudioMixin(TimelineMixin):
         self.listing.delete("cue_drop")
         if origin and abs(event.y-origin[1])>6:
             y = self.listing.canvasy(event.y)
-            index = int(y//58)
+            index = int(y//self.cue_row_height)
             if 0<=index<len(self.filtered):
-                boundary = (index+int(index>origin[0]))*58
+                boundary = (index+int(index>origin[0]))*self.cue_row_height
                 self.listing.create_line(0,boundary,self.listing.winfo_width(),boundary,
                                          fill=P.ACCENT,width=2,tags="cue_drop")
 
@@ -396,12 +419,12 @@ class StudioMixin(TimelineMixin):
         self._cue_row_drag = None
         self.listing.delete("cue_drop")
         if origin and abs(event.y-origin[1])>6:
-            index = int(self.listing.canvasy(event.y)//58)
+            index = int(self.listing.canvasy(event.y)//self.cue_row_height)
             if 0<=index<len(self.filtered) and index!=origin[0]:
                 self.reorder_cue(index-origin[0])
 
     def cue_list_menu(self,event):
-        index = int(self.listing.canvasy(event.y)//58)
+        index = int(self.listing.canvasy(event.y)//self.cue_row_height)
         if not 0<=index<len(self.filtered) or self.beat_mode:
             return
         line = self.filtered[index]["line"]
@@ -524,6 +547,10 @@ class StudioMixin(TimelineMixin):
         meta.pack(side="left",fill="x",expand=True)
         cb.bind("<<ComboboxSelected>>",lambda e:self.resize_monitor())
         divider(self.stage)
+        context=row(self.stage,11,(2,1),side="bottom")
+        self.preview_context=tk.StringVar()
+        self.preview_context_label=label(context,"",textvariable=self.preview_context,style="Hint.TLabel")
+        self.preview_locate=ttk.Button(context,text="定位本句",style="Ghost.TButton",command=self.locate_cue)
         f=row(self.stage,9,7,side="bottom")
         self.clock=tk.StringVar()
         clock=label(f,"",textvariable=self.clock,foreground=P.ACCENT,font=MONO)
@@ -660,7 +687,7 @@ class StudioMixin(TimelineMixin):
             pen.rectangle((safe,safe,w-safe-1,h-safe-1),outline="#86a6b5")
             pen.line((w//2,safe,w//2,h-safe),fill="#698594")
             pen.line((safe,h//2,w-safe,h//2),fill="#698594")
-        if box and self.cue_scope:
+        if box and self.cue_scope and not self.preview_shared():
             l,t,r,b = box
             pen.rectangle(box,outline=P.ACCENT)
             for x,y in ((l,t),(r,t),(l,b),(r,b)):
@@ -672,7 +699,7 @@ class StudioMixin(TimelineMixin):
         self.preview.configure(image=self._photo,text="")
 
     def hit(self,e):
-        if self._pv_playing or not self._box or self.beat_mode or not self.segs:
+        if self._pv_playing or not self._box or self.beat_mode or self.preview_shared() or not self.segs:
             return False
         x,y=self.monitor_point(e)
         l,t,r,b=self._box
@@ -696,7 +723,34 @@ class StudioMixin(TimelineMixin):
         self.preview.configure(cursor=cursor)
 
     def preview_cue(self):
-        return next((s for s in self.segs if self.selected_lines=={s["_line"]}),None)
+        if len(self.selected_lines)!=1:
+            return None
+        if 0<=self.cur_idx<len(self.segs) and self.segs[self.cur_idx]["_line"] in self.selected_lines:
+            return self.segs[self.cur_idx]
+        return next((s for s in self.segs if s["_line"] in self.selected_lines),None)
+
+    def preview_shared(self):
+        return self.cue_scope and bool(self.cue_panel.shared)
+
+    def update_preview_context(self,t):
+        cue = self.preview_cue()
+        outside = cue is not None and not cue["t0"]<=t<cue["t0"]+cue["dur"]
+        if self.preview_shared():
+            hint = "共享样式 · 预览仅查看"
+        elif outside:
+            hint = "当前画面不含所选字幕"
+        elif cue is not None:
+            hint = f"第 {cue['_line']} 行 · 本句预览"
+        elif len(self.selected_lines)>1:
+            hint = f"已选 {len(self.selected_lines)} 句"
+        else:
+            hint = "未选中已定时字幕"
+        if self.preview_context.get()!=hint:
+            self.preview_context.set(hint)
+        if outside and not self.preview_locate.winfo_manager():
+            self.preview_locate.pack(side="right")
+        elif not outside:
+            self.preview_locate.pack_forget()
 
     def drag_begin(self,e):
         if self.hit(e):
@@ -746,7 +800,7 @@ class StudioMixin(TimelineMixin):
             size = self.preview_scale(e) if self._drag_scale else None
             self._drag=None
             self._drag_scale=None
-            if self.selected_lines!={line} or self._pv_playing or abs(e.x-x)+abs(e.y-y)<3:
+            if self.selected_lines!={line} or self._pv_playing or self.preview_shared() or abs(e.x-x)+abs(e.y-y)<3:
                 self.refresh_preview()
                 return
             if size is not None:
@@ -764,7 +818,7 @@ class StudioMixin(TimelineMixin):
 
     def nudge_preview(self,dx,dy):
         cue = self.preview_cue()
-        if cue and self._box and not self._pv_playing and not self.beat_mode:
+        if cue and self._box and not self._pv_playing and not self.beat_mode and not self.preview_shared():
             p = self.api.prepare_segment(cue,self.style.get(),self.params())["params"]
             values = {"pos_x":p["x"]+dx/self.info["w"],"pos_y":p["y"]+dy/self.info["h"]}
             self.apply_cue_style(fields={k:f"{max(0,min(1,v)):.6f}" for k,v in values.items()})
@@ -855,6 +909,8 @@ class StudioMixin(TimelineMixin):
                 self.cue_panel.flush()
             self.cue_scope = bool(i)
             panels[i].tkraise()
+            if hasattr(self,"cue_panel"):
+                self.refresh_preview()
         f,self.settings_tab=self._tabs(self.right,["工程样式","本句"],select_tab)
         self.logframe=ttk.Frame(self.right)
         self.logbox=self.api.DarkText(self.logframe,width=1,height=3,wrap="char",bg=P.INK,fg=P.FG_DIM,
@@ -1221,11 +1277,16 @@ class StudioMixin(TimelineMixin):
         f=ttk.Frame(win,padding=24)
         f.pack(expand=True,fill="both")
         label(row(f),"导出字幕",style="Brand.TLabel")
-        r=row(f,gap=6)
+        scope=ttk.Frame(f,style="ExportScope.TFrame",padding=(12,8))
+        scope.pack(fill="x",pady=(9,6))
+        ttk.Label(scope,text="导出范围",style="ExportScope.TLabel").pack(anchor="w")
+        self.export_summary=tk.StringVar(self)
+        ttk.Label(scope,textvariable=self.export_summary,style="ExportSummary.TLabel").pack(anchor="w",pady=(4,2))
+        r=ttk.Frame(scope,style="ExportScope.TFrame")
+        r.pack(fill="x")
         self.range_export_check=ttk.Checkbutton(r,text="只导出所选区间",variable=self.export_region,
-                                               command=self.update_export_scope)
+                                               command=self.update_export_scope,style="ExportScope.TCheckbutton")
         self.range_export_check.pack(side="left")
-        label(r,"",textvariable=self.range_label)
         self.update_range_label()
         for name,var in (("输出目录",self.out_dir),("文件名",self.name)):
             r=row(f,gap=9)
@@ -1251,19 +1312,21 @@ class StudioMixin(TimelineMixin):
         button(r,"打开输出目录",self.open_out)
         self.btn_go=button(r,"开始导出",self.start,side="right",primary=True)
         self.btn_stop=button(r,"取消",self.stop,side="right",state="disabled")
-        self.export_summary=tk.StringVar(self)
-        label(f,"",textvariable=self.export_summary)
         self.update_export_scope()
 
     def update_export_scope(self):
-        if not hasattr(self,"export_summary"):
+        if not hasattr(self,"btn_go"):
             return
+        if self._running:
+            self.range_export_check.configure(state="disabled")
+            return
+        self.range_export_check.configure(state="normal" if self.range_bounds() else "disabled")
         bounds = self.export_bounds(True) if self.export_region.get() else None
         start,end = bounds or self.export_bounds()
         count = max(1,round((end-start)*self.info["fps"]))
         title = "导出区间" if bounds else "导出整首"
         fmt = self.api.fmt_mmss
-        self.export_summary.set(f"{title}  ·  {fmt(start)} – {fmt(end)}  ·  {count} 帧")
+        self.export_summary.set(f"{title}  ·  {fmt(start)} – {fmt(end)}  ·  {end-start:.2f} 秒  ·  {count} 帧")
         self.btn_go.configure(text=title)
 
     def show_export(self,*,region=False):

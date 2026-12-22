@@ -230,6 +230,18 @@ def apply(app):
         style.configure(name, bordercolor="#50515e", arrowsize=13, arrowcolor=P.FG_DIM,
                         background=P.CARD_HI, padding=(6,4))
     style.configure("Accent.TButton",foreground="#161320")
+    style.map("Accent.TButton", foreground=[("disabled",P.FG_MUTED),
+                                             ("pressed",P.FG),("active",P.FG)])
+    style.configure("InspectorTitle.TLabel",foreground=P.FG,font=("Microsoft YaHei UI",-15,"bold"))
+    style.configure("InspectorSection.TButton",anchor="w",background=P.CARD_HI,
+                    foreground=P.FG,padding=(7,3),font=("Microsoft YaHei UI",-13,"bold"))
+    style.configure("Project.TMenubutton",background=P.CARD_HI,foreground=P.FG,
+                    padding=(8,5),font=("Microsoft YaHei UI",-13))
+    style.configure("ExportScope.TFrame",background=P.CARD_HI)
+    style.configure("ExportScope.TLabel",background=P.CARD_HI,foreground=P.FG_DIM)
+    style.configure("ExportSummary.TLabel",background=P.CARD_HI,foreground=P.FG,
+                    font=("Microsoft YaHei UI",-15,"bold"))
+    style.configure("ExportScope.TCheckbutton",background=P.CARD_HI,foreground=P.FG)
     style.configure("Ghost.TButton", foreground=P.FG, padding=(9,6),font=("Microsoft YaHei UI",-14))
     style.configure("TScrollbar",arrowsize=9)
     style.layout("Vertical.TScrollbar",[("Vertical.Scrollbar.trough", {"sticky":"ns",

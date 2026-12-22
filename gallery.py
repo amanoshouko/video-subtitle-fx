@@ -1,6 +1,7 @@
 """本地风格库。卡片只渲染临时参数，选中时才写入撤销历史。"""
 import time
 import tkinter as tk
+from tkinter import ttk
 
 import numpy as np
 from PIL import Image, ImageTk
@@ -64,24 +65,32 @@ class Gallery(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW",self.destroy)
         self.job=None
         self.active=None
+        self.selected=None
         self.cards={}
         self.tw=min(268,max(180,(app.winfo_screenwidth()-90)//3))
         rows=(len(app.api.PENS)+len(style_bank.CARDS)+1)//3
         self.th=min(126,max(48,(app.winfo_screenheight()-178)//rows-51))
         top=tk.Frame(self,bg=P.BG)
         top.pack(fill="x",padx=21,pady=(16,12))
-        tk.Label(top,text="风格库",font=("Microsoft YaHei UI",-21,"bold"),bg=P.BG,fg=P.FG).pack(side="left")
+        titles=tk.Frame(top,bg=P.BG)
+        titles.pack(side="left",fill="x",expand=True)
+        tk.Label(titles,text="风格库",font=("Microsoft YaHei UI",-21,"bold"),bg=P.BG,fg=P.FG).pack(anchor="w")
+        self.target_label = tk.Label(titles,text=self.target_caption(),font=("Microsoft YaHei UI",-13),
+                                     bg=P.BG,fg=P.FG_DIM,wraplength=3*self.tw-200,justify="left")
+        self.target_label.pack(anchor="w")
         tk.Button(top,text="我的预设",command=self.show_presets,bg=P.CARD_HI,fg=P.FG,
                   activebackground=P.ACCENT_D,activeforeground=P.FG,relief="flat",padx=12).pack(side="right")
-        tk.Label(top,text="悬停预览动画 · 单击套用",font=("Microsoft YaHei UI",-13),
-                 bg=P.BG,fg=P.FG_DIM).pack(side="right",padx=10)
         grid=tk.Frame(self,bg=P.BG)
         grid.pack(padx=16)
         for i,name in enumerate([*app.api.PENS,*list(style_bank.CARDS)[1:]]):
             self.make_card(grid,i,name)
-        tk.Label(self,text="保留歌词和打点。盗作 Live 会恢复主歌或副歌各自的设置，可在「本句」指定风格。",
-                 wraplength=3*self.tw,anchor="w",font=("Microsoft YaHei UI",-13),fg=P.FG_DIM,
-                 bg=P.BG).pack(padx=21,pady=(10,16),fill="x")
+        footer=ttk.Frame(self)
+        footer.pack(padx=21,pady=(8,12),fill="x")
+        self.selection_text=tk.StringVar(self,value="选择一个风格")
+        ttk.Label(footer,textvariable=self.selection_text,style="Hint.TLabel").pack(side="left")
+        self.apply_btn=ttk.Button(footer,text="套用风格",style="Accent.TButton",state="disabled",
+                                  command=self.apply_selected)
+        self.apply_btn.pack(side="right")
         self.update_idletasks()
         x=app.winfo_rootx()+(app.winfo_width()-self.winfo_reqwidth())//2
         y=app.winfo_rooty()+(app.winfo_height()-self.winfo_reqheight())//2
@@ -89,6 +98,17 @@ class Gallery(tk.Toplevel):
         self.deiconify()
         if lines is not None:
             self.grab_set()
+
+    def target_caption(self):
+        if self.lines is None:
+            return "套用范围 · 工程样式"
+        if len(self.lines)==1:
+            line = self.lines[0]
+            row = next((r for r in self.app.rows if r["line"]==line),None)
+            if row is not None:
+                text = row["text"].replace("\\n"," ").replace("\n"," ").strip()
+                return f"套用范围 · 第 {line} 行 · {text[:30]}"
+        return f"套用范围 · 所选 {len(self.lines)} 句"
 
     def make_card(self,parent,index,name):
         api=self.app.api
@@ -128,11 +148,33 @@ class Gallery(tk.Toplevel):
         canvas.create_text(self.tw-10,self.th+19,anchor="e",text=desc,font=("Microsoft YaHei UI",-12),fill=P.FG_DIM)
         canvas.bind("<Enter>",lambda e:self.play(name))
         canvas.bind("<Leave>",lambda e:self.stop())
-        canvas.bind("<Button-1>",lambda e:self.choose(name))
-        canvas.bind("<Return>",lambda e:self.choose(name))
+        canvas.bind("<Button-1>",lambda e:self.select(name))
+        canvas.bind("<Double-Button-1>",lambda e:self.choose(name))
+        canvas.bind("<Return>",lambda e:self.apply_or_select(name))
+        canvas.bind("<space>",lambda e:self.select(name))
         canvas.bind("<FocusIn>",lambda e:self.play(name))
         canvas.bind("<FocusOut>",lambda e:self.stop())
         self.cards[name]=(canvas,frame,seg)
+
+    def select(self,name):
+        old = self.selected
+        self.selected = name
+        if old and old!=name and old!=self.active:
+            self.cards[old][0].master.configure(highlightbackground=P.BORDER)
+        self.cards[name][0].master.configure(highlightbackground=P.ACCENT)
+        self.selection_text.set(name)
+        self.apply_btn.configure(text="套用「"+name+"」",state="normal")
+
+    def apply_or_select(self,name):
+        if self.selected==name:
+            self.apply_selected()
+        else:
+            self.select(name)
+        return "break"
+
+    def apply_selected(self):
+        if self.selected:
+            self.choose(self.selected)
 
     def play(self,name):
         self.stop()
@@ -154,7 +196,7 @@ class Gallery(tk.Toplevel):
         if self.active is not None:
             c=self.cards[self.active][0]
             c.itemconfigure("sample",image=c.still)
-            c.master.configure(highlightbackground=P.BORDER)
+            c.master.configure(highlightbackground=P.ACCENT if self.active==self.selected else P.BORDER)
             self.active=None
 
     def choose(self,name):
