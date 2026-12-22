@@ -265,25 +265,31 @@ def scan_lyric_lines(text):
 
 
 def parse_lyrics(text, overlap=0.12, default_dur=2.8,
-                 min_dur=0.4, max_dur=14.0, offset=0., live=False):
+                 min_dur=0.4, max_dur=14.0, offset=0., live=False, *, project_rows=None):
     """一行一句。认得  [00:12.40] 词 / 00:12.40 词 / 12.4 词，行尾可加 @A~@D、@主歌、@副歌。
 
     没写时间的行会在 errors 里点名，可以用界面里的点拍器补。
     返回 (segments, errors)。segments 里每项 {t0, dur, text, style}。
     """
     rows, errors = [], []
-    for r in scan_lyric_lines(text):
+    for r in scan_lyric_lines(text) if project_rows is None else project_rows:
         if r["t0"] is None:
             errors.append(f"第 {r['line']} 行没时间：{r['text'][:28]}")
             continue
         errors.extend(f"第 {r['line']} 行 {msg}" for msg in r["errors"])
-        rows.append([r["t0"], r["text"], r["style"], r["line"], r["params"]])
+        rows.append(r)
 
-    rows.sort(key=lambda r: r[0])
+    rows.sort(key=lambda r: r["t0"])
     segs = []
-    for i, (t0, body, style, no, params) in enumerate(rows):
+    def is_live(row):
+        if "visual" in row:
+            return row["visual"].get("motion") in style_bank.LIVE_MOTIONS
+        return row["style"] in style_bank.LIVE_CARDS or (live and not row["style"])
+
+    for i, row in enumerate(rows):
+        t0, body, style, no, params = (row[k] for k in ("t0","text","style","line","params"))
         if i + 1 < len(rows):
-            dur = rows[i + 1][0] - t0 + overlap
+            dur = rows[i + 1]["t0"] - t0 + overlap
         else:
             dur = default_dur
             if params.get("beats"):
@@ -291,13 +297,14 @@ def parse_lyrics(text, overlap=0.12, default_dur=2.8,
         dur = max(min_dur, min(dur, max_dur))
         # 单字打点允许短于普通字幕的最短句长，换句时不能叠两个字或两个光标。
         if i+1<len(rows):
-            next_t,_,next_style,_,_=rows[i+1]
-            if (style in style_bank.LIVE_CARDS or next_style in style_bank.LIVE_CARDS
-                    or (live and (not style or not next_style))):
-                dur=min(dur,max(.001,next_t-t0))
+            if is_live(row) or is_live(rows[i+1]):
+                dur=min(dur,max(.001,rows[i+1]["t0"]-t0))
+        dur = row.get("duration",dur)
         body = body.replace("\\n", "\n")
-        segs.append({"t0": round(t0 + offset, 3), "dur": round(dur, 3), "params":params,
-                     "text": body, "style": style, "_line": no})
+        segment = dict(t0=round(t0+offset,3),dur=round(dur,3),params=params,text=body,style=style,_line=no)
+        if "visual" in row:
+            segment.update(visual=row["visual"],visual_style=row["visual_style"],visual_kana=row["visual_kana"])
+        segs.append(segment)
     return segs, errors
 
 
@@ -360,17 +367,23 @@ def _font_text(text, path, kana, moonlight=False):
 def prepare_segment(seg, style, params, scale=1., kana=False, source=None):
     """静帧、播放、导出共用同一条参数路径，先覆盖单句，再按预览缩放。"""
     resolved_style = seg.get("style") or style
-    if resolved_style in style_bank.LIVE_CARDS:
+    if "visual" in seg:
+        resolved_style = seg["visual_style"]
+        params, kana = seg["visual"], seg["visual_kana"]
+    elif resolved_style in style_bank.LIVE_CARDS:
         saved=params.get("_live_profiles",{}).get(resolved_style)
         params=saved or style_bank.live_params(resolved_style,sys.modules[__name__])
         kana=params.get("_kana",kana)
         resolved_style="M"
-    p = {**params, **seg.get("params", {})}
+    overrides = seg.get("params",{})
+    if "visual" in seg:
+        overrides = {k:v for k,v in overrides.items() if k not in ("x","y","size")}
+    p = {**params, **overrides}
     p.pop("_live_profiles",None)
     p.pop("_kana",None)
     if resolved_style in ("A","B","C"):
         p.pop("angle",None)
-    if resolved_style=="D" and style=="M":
+    if "visual" not in seg and resolved_style=="D" and style=="M":
         p.pop("motion",None)
         if p.get("out_motion")=="退格":
             p["out_motion"]="淡出"
@@ -1078,7 +1091,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         if _winmm is None:
             messagebox.showerror("用不了", "拿不到 winmm，点拍不可用；手写时间仍可正常出片")
             return
-        rows = scan_lyric_lines(self.lyric.get("1.0", "end"))
+        rows = self.project_rows(self.lyric.get("1.0","end"))
         if only_line is not None:
             rows=[r for r in rows if r["line"]==only_line]
         if not rows:
@@ -1211,7 +1224,10 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._beat_hint()
 
     def set_line_time(self, line_no, t, text, suffix=""):
-        new = (f"[{fmt_mmss(t)}] {text}" if t is not None else text) + (suffix or "")
+        stamp = fmt_mmss(t) if t is not None else ""
+        if t is not None and abs(t-round(t,2)) > .0001:
+            stamp = f"{int(t//60):02d}:{t%60:06.3f}"
+        new = (f"[{stamp}] {text}" if t is not None else text) + (suffix or "")
         # 点拍期间 Text 是 disabled，写之前临时解锁
         was = str(self.lyric.cget("state"))
         if was == "disabled":
@@ -1359,6 +1375,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                     self.filter.set("")
                     self.commit_edit()
                     self.lyric.replace("1.0","end-1c",lyrics)
+                    self._cue_data = {}
+                    self._cue_text = self.lyric.get("1.0","end-1c")
                     rows=scan_lyric_lines(lyrics)
                     first=next((r["line"] for r in rows if r["t0"] is not None),1)
                     self.lyric.mark_set("insert",f"{first}.0")
@@ -1465,6 +1483,23 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                     self.refresh_preview()
                 return
 
+    def project_rows(self, text):
+        rows = scan_lyric_lines(text)
+        data = self.cue_data()
+        if not data:
+            return rows
+        base = self.style_state()
+        profiles = self.live_profiles(base)
+        for r in rows:
+            item = data.get(str(r["line"]),{})
+            if "duration" in item:
+                r["duration"] = item["duration"]
+            if item.get("card") or item.get("fields"):
+                state = self.cue_style(r,item,base,profiles)
+                r.update(visual=style_bank.render_params(state,self.api),
+                         visual_style=state["style"],visual_kana=state["kana"])
+        return rows
+
     def _reparse(self):
         try:
             ov = float(self.overlap.get() or 0.12)
@@ -1480,7 +1515,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             offset = 0.
             self.offset_error = True
         live=self.style.get()=="M" and self.motion.get() in style_bank.LIVE_MOTIONS
-        segs, errs = parse_lyrics(txt, overlap=ov, offset=offset, live=live)
+        self.rows = self.project_rows(txt)
+        segs, errs = parse_lyrics(txt, overlap=ov, offset=offset, live=live, project_rows=self.rows)
         self.param_errors = [e for e in errs if " 无效（" in e]
         if self.offset_error:
             errs.insert(0,"整体偏移必须是秒数")
@@ -1489,7 +1525,6 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._seg_starts = [s["t0"] for s in segs]
         self._pv_segments = []
         self._pv_starts = []
-        self.rows=scan_lyric_lines(txt)
         self.draw_rows()
         n_all = len(self.rows)
         n_todo = max(0, n_all - len(segs))
@@ -2004,6 +2039,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                 return None
 
     def start(self):
+        self.cue_panel.flush()
         if self.beat_mode:
             self.beat_end()
         if self._running:

@@ -308,6 +308,14 @@ class StudioMixin(TimelineMixin):
         c.bind("<MouseWheel>",lambda e:c.yview_scroll(-int(e.delta/40),"units"))
         c.bind("<Button-1>",self.pick_row)
         c.bind("<Double-1>",lambda e:self.pick_row(e,True))
+        c.bind("<B1-Motion>",self.drag_cue_row)
+        c.bind("<ButtonRelease-1>",self.drop_cue_row)
+        c.bind("<Delete>",lambda e:self.delete_cues())
+        c.bind("<Control-c>",self.copy_cues)
+        c.bind("<Control-v>",lambda e:self.paste_cues())
+        c.bind("<Button-3>",self.cue_list_menu)
+        c.bind("<Alt-Up>",lambda e:self.reorder_cue(-1))
+        c.bind("<Alt-Down>",lambda e:self.reorder_cue(1))
         self.lyric=self.api.DarkText(self.stack,width=1,height=1,wrap="char",font=FONT,
                     bg=P.CARD,fg=P.FG,insertbackground=P.ACCENT,selectbackground=P.ACCENT_D,
                     selectforeground=P.FG,relief="flat",padx=12,pady=10,spacing3=7,undo=False)
@@ -333,7 +341,7 @@ class StudioMixin(TimelineMixin):
         offset=self.offset_value()
         for i,r in enumerate(self.filtered):
             y=i*58
-            hot=r["line"]==getattr(self,"_line",0)
+            hot=r["line"] in getattr(self,"selected_lines",())
             if hot:
                 c.create_rectangle(0,y,w,y+58,fill=SELECT,width=0)
                 c.create_rectangle(0,y,4,y+58,fill=P.ACCENT,width=0)
@@ -346,8 +354,10 @@ class StudioMixin(TimelineMixin):
                 stamp=("−" if t<0 else "")+self.api.fmt_mmss(abs(t))
             c.create_text(18,y+16,text=stamp,
                           anchor="w",font=MONO,fill=P.ACCENT if hot else P.FG_DIM)
-            if r["style"] and r["style"]!="D":
-                c.create_text(w-12,y+16,text=r["style"],fill=P.ACCENT,font=MONO,anchor="e")
+            card = self._cue_data.get(str(r["line"]),{}).get("card") if hasattr(self,"_cue_data") else None
+            mark = card or r["style"]
+            if mark and mark!="D":
+                c.create_text(w-12,y+16,text=mark,fill=P.ACCENT,font=MONO,anchor="e")
             text=r["text"]
             limit=max(3,(w-24)//16)
             if len(text)>limit:
@@ -359,15 +369,97 @@ class StudioMixin(TimelineMixin):
         i=int(self.listing.canvasy(e.y)//58)
         if self.beat_mode or not 0<=i<len(self.filtered):
             return
-        self.preview_stop()
-        self._pv_paused_at=None
-        self._jump_to(self.filtered[i]["line"])
-        self.redraw_editor()
+        self.listing.focus_set()
+        self.select_cue(self.filtered[i]["line"],getattr(e,"state",0))
+        self._cue_row_drag = None if edit or e.state & 5 or self.filter.get() else (i,e.y)
         if edit:
             self.lyrics_tab(1)
             self.lyric.tag_remove("sel","1.0","end")
             self.lyric.mark_set("insert",f"{self._line}.end")
             self.lyric.text.focus_set()
+
+    def drag_cue_row(self,event):
+        origin = getattr(self,"_cue_row_drag",None)
+        self.listing.delete("cue_drop")
+        if origin and abs(event.y-origin[1])>6:
+            y = self.listing.canvasy(event.y)
+            index = int(y//58)
+            if 0<=index<len(self.filtered):
+                boundary = (index+int(index>origin[0]))*58
+                self.listing.create_line(0,boundary,self.listing.winfo_width(),boundary,
+                                         fill=P.ACCENT,width=2,tags="cue_drop")
+
+    def drop_cue_row(self,event):
+        origin = getattr(self,"_cue_row_drag",None)
+        self._cue_row_drag = None
+        self.listing.delete("cue_drop")
+        if origin and abs(event.y-origin[1])>6:
+            index = int(self.listing.canvasy(event.y)//58)
+            if 0<=index<len(self.filtered) and index!=origin[0]:
+                self.reorder_cue(index-origin[0])
+
+    def cue_list_menu(self,event):
+        index = int(self.listing.canvasy(event.y)//58)
+        if not 0<=index<len(self.filtered) or self.beat_mode:
+            return
+        line = self.filtered[index]["line"]
+        if line not in self.selected_lines:
+            self.select_cue(line)
+        self.listing.focus_set()
+        menu = tk.Menu(self,tearoff=False)
+        if len(self.selected_lines)==1:
+            menu.add_command(label="上移",command=lambda:self.reorder_cue(-1))
+            menu.add_command(label="下移",command=lambda:self.reorder_cue(1))
+            menu.add_command(label="复制样式",command=self.copy_cue_style)
+        menu.add_command(label="复制所选字幕",command=self.copy_cues)
+        if getattr(self,"_copied_cues",None):
+            menu.add_command(label="粘贴到播放头",command=self.paste_cues)
+        if getattr(self,"_copied_cue_style",None):
+            menu.add_command(label="粘贴样式",command=self.paste_cue_style)
+        menu.add_command(label="更换风格",command=lambda:self.show_gallery(tuple(self.selected_lines)))
+        menu.add_command(label="删除所选字幕",command=self.delete_cues)
+        menu.tk_popup(event.x_root,event.y_root)
+
+    def reorder_cue(self,direction):
+        if self.beat_mode or len(self.selected_lines)!=1:
+            return "break"
+        self.cue_panel.flush()
+        self.preview_stop()
+        self._reparse()
+        line = next(iter(self.selected_lines))
+        current = next((i for i,r in enumerate(self.rows) if r["line"]==line),None)
+        if current is None or not 0<=current+direction<len(self.rows):
+            return "break"
+        target = current+direction
+        lo,hi = sorted((current,target))
+        slots = self.rows[lo:hi+1]
+        if len({r["t0"] is None for r in slots})!=1:
+            self.status.set("已定时字幕与待点拍歌词分别排序")
+            return "break"
+        moved = list(slots)
+        moved.insert(target-lo,moved.pop(current-lo))
+        segments = {s["_line"]:s for s in self.segs}
+        for slot,source in zip(slots,moved):
+            if slot["line"] in segments:
+                dur = segments[slot["line"]]["dur"]
+                beats = source["params"].get("beats",[])
+                if beats and beats[-1]>=dur:
+                    self.status.set("目标时段短于逐字拍点，无法排序")
+                    return "break"
+        self.commit_edit()
+        items = self.cue_data()
+        originals = {r["line"]:items.pop(str(r["line"]),{}) for r in slots}
+        for slot,source in zip(slots,moved):
+            dest = slot["line"]
+            item = originals[source["line"]]
+            if dest in segments:
+                item["duration"] = segments[dest]["dur"]
+            if item:
+                items[str(dest)] = item
+            self.set_line_time(dest,slot["t0"],source["text"],source["suffix"])
+        line = self.rows[target]["line"]
+        self.finish_cue_timing(items,{line},line)
+        return "break"
 
     def search_toggle(self,force=False):
         if self.beat_mode:
@@ -580,13 +672,18 @@ class StudioMixin(TimelineMixin):
                 self.refresh_preview()
                 return
             w,h=self._layers[0].size
+            if self.cue_scope:
+                position = {key:f"{min(1,max(0,v)):.4f}" for key,v in
+                            (("pos_x",px+(e.x-x)/w),("pos_y",py+(e.y-y)/h))}
+                self.apply_cue_style(fields=position,lines=[line])
+                return
             for key,v in (("x",px+(e.x-x)/w),("y",py+(e.y-y)/h)):
                 self.line_fields[key].set(f"{min(1,max(0,v)):.4f}")
             self.apply_line()
 
     gallery=None
 
-    def show_gallery(self):
+    def show_gallery(self, lines=None):
         if self.beat_mode:
             self.status.set("请先结束点拍")
             return
@@ -594,7 +691,9 @@ class StudioMixin(TimelineMixin):
             self.gallery.lift()
             return self.gallery
         self.pause_for_edit()
-        self.gallery=Gallery(self)
+        if lines is None and self.cue_scope:
+            lines = tuple(self.selected_lines)
+        self.gallery=Gallery(self,lines)
         return self.gallery
 
     def change_layout(self,event=None):
@@ -644,7 +743,13 @@ class StudioMixin(TimelineMixin):
         update()
 
     def _settings(self):
-        f,self.settings_tab=self._tabs(self.right,["样式","本句"],lambda i:panels[i].tkraise())
+        from cue_inspector import CueInspector
+        def select_tab(i):
+            if hasattr(self,"cue_panel"):
+                self.cue_panel.flush()
+            self.cue_scope = bool(i)
+            panels[i].tkraise()
+        f,self.settings_tab=self._tabs(self.right,["工程样式","本句"],select_tab)
         self.logframe=ttk.Frame(self.right)
         self.logbox=self.api.DarkText(self.logframe,width=1,height=3,wrap="char",bg=P.INK,fg=P.FG_DIM,
                                       font=MONO,relief="flat",padx=8,pady=5,state="disabled")
@@ -658,35 +763,24 @@ class StudioMixin(TimelineMixin):
         for panel in panels:
             panel.grid(row=0,column=0,sticky="nsew")
         self.settings_tab(0)
-        self.line_title=tk.StringVar()
-        self.line_fields={}
-        f=row(panels[1],16,14)
-        label(f,"",textvariable=self.line_title,foreground=P.ACCENT)
-        f=row(panels[1],16,6)
-        label(f,"本句风格")
+        # 原文的行尾标记仍由旧的编辑命令读取和写回。
         self.line_style=tk.StringVar(value="跟随全局")
-        ttk.Combobox(f,textvariable=self.line_style,state="readonly",width=10,
-                     values=("跟随全局",*style_bank.LIVE_CARDS,"A","B","C","D")).pack(side="right")
-        for key,title in [("x","横向位置    0 – 1"),("y","纵向位置    0 – 1"),("size","字号    8 – 400 px")]:
-            f=row(panels[1],16,6)
-            caption=label(f,title)
-            if key=="size":
-                line_size_caption=caption
-            v=self.line_fields[key]=tk.StringVar()
-            entry=ttk.Entry(f,textvariable=v,width=10)
-            entry.pack(side="right")
-            entry.bind("<Return>",lambda e:self.apply_line())
-        def sync_line_size(*_):
-            section=self.line_style.get()
-            big=section=="副歌" or (section=="跟随全局" and self.motion.get()=="大字")
-            line_size_caption.configure(text="字号    8 – 90 %" if big else "字号    8 – 400 px")
-        self.line_style.trace_add("write",sync_line_size)
-        self.motion.trace_add("write",sync_line_size)
-        f=row(panels[1],14,12)
-        button(f,"应用到本句",self.apply_line,primary=True)
-        button(f,"恢复全局",self.reset_line)
-        ttk.Label(panels[1],text="盗作 Live 副歌的字号按画面短边百分比计算。暂停后可在预览里拖动字幕。",wraplength=250,
-                  style="Hint.TLabel").pack(anchor="w",padx=16)
+        self.line_fields={key:tk.StringVar() for key in ("x","y","size")}
+        cue_canvas = tk.Canvas(panels[1],bg=P.CARD,highlightthickness=0,width=1,height=1)
+        cue_scroll = ttk.Scrollbar(panels[1],command=cue_canvas.yview)
+        cue_scroll.pack(side="right",fill="y")
+        cue_canvas.pack(fill="both",expand=True)
+        cue_canvas.configure(yscrollcommand=cue_scroll.set,yscrollincrement=18)
+        self.cue_panel = CueInspector(cue_canvas,self)
+        panel_window = cue_canvas.create_window(0,0,window=self.cue_panel,anchor="nw")
+        self.cue_panel.bind("<Configure>",lambda e:cue_canvas.configure(scrollregion=cue_canvas.bbox("all")))
+        cue_canvas.bind("<Configure>",lambda e:cue_canvas.itemconfigure(panel_window,width=e.width))
+        def bind_cue_scroll(widget):
+            if not isinstance(widget,ttk.Combobox):
+                widget.bind("<MouseWheel>",lambda e:cue_canvas.yview_scroll(-int(e.delta/120),"units"))
+            for child in widget.winfo_children():
+                bind_cue_scroll(child)
+        bind_cue_scroll(cue_canvas)
         c=self.inspector=tk.Canvas(panels[0],bg=P.CARD,highlightthickness=0,width=1,height=1)
         sb=ttk.Scrollbar(panels[0],command=c.yview)
         sb.pack(side="right",fill="y")
@@ -995,11 +1089,11 @@ class StudioMixin(TimelineMixin):
         button(f,"存为预设",self.save_preset)
         route_scroll(c)
 
-    def reset_line(self):
-        self.line_style.set("跟随全局")
-        for v in self.line_fields.values():
-            v.set("")
-        self.apply_line()
+    def refresh_cue_panel(self):
+        if hasattr(self,"cue_panel"):
+            rows = [r for r in self.api.scan_lyric_lines(self.lyric.get("1.0","end-1c"))
+                    if r["line"] in self.selected_lines]
+            self.cue_panel.display(rows,self.cue_data())
 
     def _toggle_log(self):
         if self.log_visible:

@@ -1,9 +1,10 @@
 """基于原文行号的时间轴。波形由随附 ffmpeg 以 10 ms 为单位提取。"""
 import math
+from copy import deepcopy
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import simpledialog, ttk
 import numpy as np
 from PIL import Image,ImageDraw,ImageTk
 from theme import Palette as P
@@ -42,6 +43,8 @@ class TimelineMixin:
         from studio import row,label,button,divider
         f=row(self.tracks,10,4)
         button(f,"分割",self.split_clip,"split")
+        button(f,"添加字幕",self.insert_at_playhead)
+        button(f,"删除",self.delete_cues)
         self.snap=False
         self.snap_btn=button(f,"吸附",self.toggle_snap,"snap")
         button(f,"自动对齐",self.align_clip,"align")
@@ -57,6 +60,12 @@ class TimelineMixin:
         self.timeline.pack(fill="both",expand=True)
         self.timeline.bind("<MouseWheel>",lambda e:self.scroll_track("scroll",-int(e.delta/120),"units"))
         self.timeline.bind("<Control-MouseWheel>",lambda e:self.zoom_by(1 if e.delta>0 else -1))
+        self.timeline.bind("<Delete>",lambda e:self.delete_cues())
+        self.timeline.bind("<Control-c>",self.copy_cues)
+        self.timeline.bind("<Control-v>",lambda e:self.paste_cues())
+        self.timeline.bind("<Escape>",self.cancel_timeline_drag)
+        self.timeline.bind("<Motion>",self.timeline_hover)
+        self.timeline.bind("<Button-3>",self.timeline_menu)
 
     def stop_wave(self):
         if self.wave_cancel:
@@ -164,13 +173,13 @@ class TimelineMixin:
         self.drawn_line=getattr(self,"_line",None)
         for i,s in enumerate(self.segs):
             t=s["t0"]
-            end=min(t+s["dur"],self.segs[i+1]["t0"] if i+1<len(self.segs) else d)
+            end=t+s["dur"]
             x1=max(g+2,self._x(t)+2)
-            x2=min(w-1,self._x(end)-2)
+            x2=min(w-1,max(self._x(end)-2,self._x(t)+6))
             if x2<=x1:
                 continue
             self.clips.append((x1,x2,i))
-            hot=s["_line"]==self.drawn_line
+            hot=s["_line"] in self.selected_lines
             dur=self.info["dur"]
             outside=t+s["dur"]<=0 or (dur and t>=dur)
             clipped=t<0 or (dur and t+s["dur"]>dur)
@@ -178,6 +187,10 @@ class TimelineMixin:
             inset=max(3,(a-r)*.16)
             c.create_rectangle(x1,r+inset,x2,a-inset,fill="#443961" if hot else color,
                                outline=P.ACCENT if hot else "#444550",width=2 if hot else 1)
+            if hot:
+                handles = (x1+3,x2-3) if x2-x1>=16 else (x1-3,x2+3)
+                for edge in handles:
+                    c.create_line(edge,r+inset+4,edge,a-inset-4,fill=P.ACCENT)
             if clipped:
                 c.create_line(x1,r+inset,x2,r+inset,fill="#ff758c" if outside else "#ffbb77",width=2)
             count=int((x2-x1-16)//15)
@@ -211,9 +224,6 @@ class TimelineMixin:
         self.playhead=t
         if not hasattr(self,"rule_h"):
             return
-        # 原文编辑中不能自动选中下一整行，否则下一次输入可能覆盖歌词。
-        if self._pv_playing and not self.beat_mode and not self.raw and not self._loop_range:
-            self.select_time(t)
         if not self.start_sec<=t<=self.start_sec+self.span:
             self.start_sec=t-self.span*.2
             self._tl_redraw()
@@ -230,7 +240,7 @@ class TimelineMixin:
         if self.segs:
             self.cur_idx=idx
 
-    def seek(self,t):
+    def seek(self,t,select=True):
         if self.beat_mode:
             return
         self.preview_stop()
@@ -238,42 +248,146 @@ class TimelineMixin:
         limit=self.info["dur"] or self.duration()
         t=max(0,min(t,limit-1/max(1,self.info["fps"])))
         self._pv_paused_at=t
-        self.select_time(t)
+        if select:
+            self.select_time(t)
         self.refresh_preview()
 
     def step_frame(self,delta):
-        self.seek(self.playhead+delta/max(1,self.info["fps"]))
+        self.seek(self.playhead+delta/max(1,self.info["fps"]),select=False)
+
+    def select_cue(self,line,modifiers=0,*,focus_panel=True):
+        self.cue_panel.flush()
+        self.commit_edit()
+        self.preview_stop()
+        previous = set(self.selected_lines)
+        if modifiers & 4:
+            previous.symmetric_difference_update({line})
+        elif modifiers & 1:
+            ordered = [s["_line"] for s in self.segs]
+            ordered.extend(r["line"] for r in self.rows if r["line"] not in ordered)
+            anchor = getattr(self,"_selection_anchor",line)
+            a,b = sorted((ordered.index(anchor) if anchor in ordered else ordered.index(line),ordered.index(line)))
+            previous = set(ordered[a:b+1])
+        else:
+            previous = {line}
+            self._selection_anchor = line
+        self._pv_paused_at = None
+        self._jump_to(line if line in previous or not previous else min(previous))
+        self.selected_lines = previous
+        self._history_selection = set(previous)
+        if focus_panel:
+            self.settings_tab(1)
+        self.redraw_editor(update_line=False)
+        self.refresh_cue_panel()
+
+    def timeline_hit(self,e):
+        if not hasattr(self,"clips") or not self.rule_h<e.y<self.audio_y:
+            return None,"seek"
+        hits = [(left,right,i) for left,right,i in self.clips if left-2<=e.x<=right+2]
+        for left,right,i in self.clips:
+            if self.segs[i]["_line"] in self.selected_lines:
+                wide = right-left>=16
+                left_hit = abs(e.x-left)<=6 if wide else left-6<=e.x<left
+                right_hit = abs(e.x-right)<=6 if wide else right<e.x<=right+6
+                if left_hit and self._x(self.segs[i]["t0"])>=self.gutter:
+                    return i,"start"
+                if right_hit and self._x(self.segs[i]["t0"]+self.segs[i]["dur"])<=self.timeline.winfo_width():
+                    return i,"end"
+        return (hits[-1][2],"move") if hits else (None,"box")
+
+    def timeline_hover(self,e):
+        i,kind = self.timeline_hit(e)
+        self.timeline.configure(cursor="sb_h_double_arrow" if kind in ("start","end") else
+                                "fleur" if i is not None else "crosshair")
+
+    def timeline_menu(self,event):
+        if self.beat_mode or event.x<self.gutter:
+            return
+        self.timeline.focus_set()
+        index,_ = self.timeline_hit(event)
+        menu = tk.Menu(self,tearoff=False)
+        if index is None:
+            point = self._tl_at(event.x)
+            menu.add_command(label=f"在 {self.api.fmt_mmss(point)} 添加字幕",
+                             command=lambda:self.insert_at_playhead(point))
+            if getattr(self,"_copied_cues",None):
+                menu.add_command(label="在此粘贴字幕",command=lambda:self.paste_cues(point))
+        else:
+            line = self.segs[index]["_line"]
+            if line not in self.selected_lines:
+                self.select_cue(line)
+            menu.add_command(label="更换风格",command=lambda:self.show_gallery(tuple(self.selected_lines)))
+            menu.add_command(label="复制所选字幕",command=self.copy_cues)
+            if len(self.selected_lines)==1:
+                menu.add_command(label="复制样式",command=self.copy_cue_style)
+            if getattr(self,"_copied_cue_style",None):
+                menu.add_command(label="粘贴样式",command=self.paste_cue_style)
+            menu.add_command(label="删除所选字幕",command=self.delete_cues)
+        menu.tk_popup(event.x_root,event.y_root)
+
+    def cancel_timeline_drag(self,event=None):
+        self.gesture = None
+        self.timeline.delete("drag_box")
+        self.cursor(self.playhead)
+        return "break"
 
     def _tl_press(self,e):
         if self.beat_mode or e.x<self.gutter or not hasattr(self,"clips"):
             return
         self.was_playing=self._pv_playing
+        self.cue_panel.flush()
+        self.timeline.focus_set()
         self.preview_stop()
         self._reparse()
-        i=next((i for left,right,i in self.clips if left<=e.x<=right),None) if self.rule_h<e.y<self.audio_y else None
-        self.gesture=e.x,i
+        i,kind = self.timeline_hit(e)
+        self.gesture=e.x,i,kind,getattr(e,"state",0)
         self.gesture_text=self.lyric.get("1.0","end-1c")
         self._tl_drag(e)
 
     def _tl_drag(self,e):
         if self.gesture is None:
             return
-        x,i=self.gesture
+        x,i,kind,_=self.gesture
         if self.gesture_text!=self.lyric.get("1.0","end-1c"):
             self.gesture=None
             self.cursor(self.playhead)
             return
+        self.timeline.delete("drag_box")
+        if kind=="box" and abs(e.x-x)>3:
+            self.timeline.create_rectangle(x,self.rule_h,e.x,self.audio_y,
+                                           outline=P.ACCENT,dash=(3,2),tags="drag_box")
+            return
         t=self._tl_at(e.x)
         if i is not None and abs(e.x-x)>3:
-            t=self.segs[i]["t0"]+(e.x-x)/self.pps
+            segment=self.segs[i]
+            origin=segment["t0"]+(segment["dur"] if kind=="end" else 0)
+            t=origin+(e.x-x)/self.pps
             if self.snap:
                 near=self.onset(t,min(.12,10/self.pps))
                 if near is not None:
                     t=near
-                if abs(t-self.playhead)*self.pps<=8:
-                    t=self.playhead
+                edges = [self.playhead]
+                for s in self.segs:
+                    if s is not segment and s["_line"] not in self.selected_lines:
+                        edges.extend((s["t0"],s["t0"]+s["dur"]))
+                closest = min(edges,key=lambda value:abs(value-t))
+                if abs(t-closest)*self.pps<=8:
+                    t=closest
         self.target=max(0,t)
         self.cursor(self.target)
+        if i is not None and abs(e.x-x)>3:
+            start,end = segment["t0"],segment["t0"]+segment["dur"]
+            if kind=="move":
+                start,end = self.target,self.target+segment["dur"]
+            elif kind=="start":
+                start = min(self.target,end)
+            else:
+                end = max(self.target,start)
+            note = f"{self.api.fmt_mmss(start)} – {self.api.fmt_mmss(end)} · {end-start:.3f} 秒"
+            self.timeline.create_rectangle(self._x(start),self.rule_h,self._x(end),self.audio_y,
+                                           outline=P.ACCENT,dash=(3,2),tags="drag_box")
+            self.timeline.create_text(self.gutter+8,self.rule_h+10,anchor="w",
+                                      text=note,fill=P.FG,tags="drag_box")
 
     def _tl_release(self,e):
         if self.gesture is None:
@@ -281,12 +395,35 @@ class TimelineMixin:
         self._tl_drag(e)
         if self.gesture is None:
             return
-        x,i=self.gesture
+        x,i,kind,modifiers=self.gesture
         self.gesture=None
+        self.timeline.delete("drag_box")
         if i is not None and abs(e.x-x)>3:
-            self.retime(i,self.target)
+            line = self.segs[i]["_line"]
+            if kind in ("start","end"):
+                self.trim_cue(i,kind,self.target)
+            else:
+                lines = self.selected_lines if line in self.selected_lines else {line}
+                self.move_cues(i,self.target,lines)
+        elif i is not None:
+            self.select_cue(self.segs[i]["_line"],modifiers)
+        elif kind=="box" and abs(e.x-x)>3:
+            lo,hi = sorted((x,e.x))
+            lines = {self.segs[j]["_line"] for a,b,j in self.clips if a<=hi and b>=lo}
+            if modifiers & 4:
+                lines |= self.selected_lines
+            if lines:
+                self.select_cue(min(lines))
+            self.selected_lines = lines
+            self.refresh_cue_panel()
+            self.draw_rows()
+            self._tl_redraw()
         else:
-            self.seek(self.target)
+            if kind=="box":
+                self.selected_lines.clear()
+                self.draw_rows()
+                self.refresh_cue_panel()
+            self.seek(self.target,select=False)
             if self.was_playing:
                 self.preview_play(self._pv_paused_at)
 
@@ -317,23 +454,226 @@ class TimelineMixin:
         if self.beat_mode or self.offset_error:
             self.cursor(self.playhead)
             return
+        self.move_cues(i,t,{self.segs[i]["_line"]})
+
+    def move_cues(self, index, target, lines):
+        if self.beat_mode or self.offset_error:
+            return
+        if not lines <= {s["_line"] for s in self.segs}:
+            self.status.set("所选歌词中有待点拍的句子")
+            return
         self.preview_stop()
-        r=next(r for r in self.rows if r["line"]==self.segs[i]["_line"])
-        lo=max(0,self.offset_value(),self.segs[i-1]["t0"]+.04 if i else 0)
-        hi=self.segs[i+1]["t0"]-.04 if i+1<len(self.segs) else (self.info["dur"] or float("inf"))
-        if not lo<=t<=hi:
-            self.status.set("调整超出相邻句范围，时间未修改")
+        delta = target-self.segs[index]["t0"]
+        lower,upper = -float("inf"),float("inf")
+        limit = self.info["dur"] or float("inf")
+        minimum = max(0,self.offset_value())
+        for i,s in enumerate(self.segs):
+            if s["_line"] not in lines:
+                continue
+            t,end = s["t0"],s["t0"]+s["dur"]
+            lower,upper = max(lower,min(0,minimum-t)),min(upper,max(0,limit-end))
+            if i and self.segs[i-1]["_line"] not in lines:
+                before = self.segs[i-1]
+                lower = max(lower,min(0,before["t0"]+.04-t))
+            if i+1<len(self.segs) and self.segs[i+1]["_line"] not in lines:
+                upper = min(upper,max(0,self.segs[i+1]["t0"]-.04-t))
+        delta = round(max(lower,min(upper,delta)),3)
+        if not delta:
             self.cursor(self.playhead)
             return
         self.commit_edit()
-        self.set_line_time(r["line"],t-self.offset_value(),r["text"],r["suffix"])
-        self._jump_to(r["line"])
+        data = self.cue_data()
+        rows = {r["line"]:r for r in self.rows}
+        for i,s in enumerate(self.segs):
+            if s["_line"] not in lines:
+                continue
+            self.keep_duration(data,s)
+            if i:
+                self.keep_duration(data,self.segs[i-1])
+            r = rows[s["_line"]]
+            self.set_line_time(r["line"],round(r["t0"]+delta,3),r["text"],r["suffix"])
+        self.finish_cue_timing(data,lines,self.segs[index]["_line"])
+
+    def keep_duration(self,data,segment):
+        data.setdefault(str(segment["_line"]),{}).setdefault("duration",segment["dur"])
+
+    def finish_cue_timing(self,data,lines,primary):
+        self._cue_data = data
+        self._cue_text = self.lyric.get("1.0","end-1c")
+        self.selected_lines = set(lines)
+        self.lyric.mark_set("insert",f"{primary}.0")
+        self._pv_paused_at = None
         self.commit_edit()
-        self._pv_paused_at=None
         self.redraw_editor()
 
-    def split_clip(self):
+    def trim_cue(self,index,edge,target):
+        if self.beat_mode or self.offset_error:
+            return
+        self.preview_stop()
+        segment = self.segs[index]
+        line = segment["_line"]
+        r = next(r for r in self.rows if r["line"]==line)
+        start,end = segment["t0"],segment["t0"]+segment["dur"]
+        frame = 1/max(1,self.info["fps"])
+        beats = r["params"].get("beats",[])
+        suffix = r["suffix"]
+        if edge=="start":
+            lo = min(start,max(0,self.offset_value()))
+            if index:
+                previous = self.segs[index-1]
+                lo=max(lo,min(start,previous["t0"]+previous["dur"]))
+            hi = min(end-frame,start+beats[0]-.001) if beats else end-frame
+            new = min(max(start,hi),max(lo,target))
+            if beats:
+                suffix=self.api.RE_BEATS.sub("",suffix)+self.api.beat_suffix([round(start+b-new,3) for b in beats])
+            start = round(new,3)
+        else:
+            lo = start+max(frame,(beats[-1]+frame) if beats else 0)
+            hi = max(end,self.info["dur"] or float("inf"))
+            if index+1<len(self.segs):
+                hi = min(hi,max(end,self.segs[index+1]["t0"]))
+            end = round(max(min(lo,end),min(hi,target)),3)
+        self.commit_edit()
+        data = self.cue_data()
+        if index:
+            self.keep_duration(data,self.segs[index-1])
+        data.setdefault(str(line),{})["duration"] = round(end-start,3)
+        self.set_line_time(line,round(start-self.offset_value(),3),r["text"],suffix)
+        self.finish_cue_timing(data,self.selected_lines|{line},line)
+
+    def delete_cues(self):
+        if self.beat_mode or not self.selected_lines:
+            return "break"
+        self.cue_panel.flush()
+        self.preview_stop()
+        self._reparse()
+        lines = self.selected_lines & {r["line"] for r in self.rows}
+        if not lines:
+            return "break"
+        self.commit_edit()
+        data = self.cue_data()
+        for i,s in enumerate(self.segs):
+            if i and s["_line"] in lines and self.segs[i-1]["_line"] not in lines:
+                self.keep_duration(data,self.segs[i-1])
+        text = self.lyric.get("1.0","end-1c").split("\n")
+        retained = [(n,value) for n,value in enumerate(text,1) if n not in lines]
+        remapped = {str(new):data[str(old)] for new,(old,_) in enumerate(retained,1) if str(old) in data}
+        self.lyric.replace("1.0","end-1c","\n".join(value for _,value in retained))
+        available = [n for n,(_,value) in enumerate(retained,1) if self.api.scan_lyric_lines(value)]
+        primary = next((n for n in available if n>=min(lines)),available[-1] if available else 1)
+        self.finish_cue_timing(remapped,{primary} if available else set(),primary)
+        return "break"
+
+    def insert_at_playhead(self,point=None):
         if self.beat_mode:
+            return
+        self.cue_panel.flush()
+        self.preview_stop()
+        self._reparse()
+        playhead = round(self.playhead if point is None else point,3)
+        start = round(playhead-self.offset_value(),3)
+        frame = 1/max(1,self.info["fps"])
+        if (self.offset_error or start<0 or
+                self.info["dur"] and playhead+frame>self.info["dur"]):
+            self.status.set("当前位置不足一帧，或整体偏移使起点为负")
+            return
+        upcoming = next((s for s in self.segs if s["t0"]>=playhead),None)
+        if upcoming and upcoming["t0"]-playhead<frame:
+            self.status.set("当前位置与已有字幕起点过近")
+            return
+        previous = next((s for s in reversed(self.segs) if s["t0"]<playhead),None)
+        if previous:
+            beats = previous["params"].get("beats",[])
+            if beats and previous["t0"]+beats[-1]+frame>playhead:
+                self.status.set("在最后一个逐字拍点之后添加")
+                return
+        prompt = f"开始 {self.api.fmt_mmss(playhead)}"
+        if previous and previous["t0"]+previous["dur"]>playhead:
+            if playhead-previous["t0"]<frame:
+                self.status.set("插入会让上一句不足一帧")
+                return
+            prompt += "，上一句将在此结束"
+        value = simpledialog.askstring("添加字幕",prompt,parent=self)
+        if not value or not value.strip():
+            return
+        self.commit_edit()
+        data = self.cue_data()
+        raw = self.lyric.get("1.0","end-1c")
+        line = upcoming["_line"] if upcoming else len(raw.split("\n"))+1 if raw else 1
+        if previous and previous["t0"]+previous["dur"]>playhead:
+            data.setdefault(str(previous["_line"]),{})["duration"] = round(playhead-previous["t0"],3)
+        remapped = {str(int(k)+(int(k)>=line)):v for k,v in data.items()}
+        end = min(playhead+2.8,upcoming["t0"] if upcoming else float("inf"),
+                  self.info["dur"] or float("inf"))
+        remapped[str(line)] = {"duration":round(end-playhead,3)}
+        rows = raw.split("\n") if raw else []
+        rows.insert(line-1,"")
+        self.lyric.replace("1.0","end-1c","\n".join(rows))
+        self.set_line_time(line,start,value.strip().replace("\n","\\n"))
+        self.finish_cue_timing(remapped,{line},line)
+        self.settings_tab(1)
+
+    def copy_cues(self,event=None):
+        if self.beat_mode:
+            return "break"
+        self.cue_panel.flush()
+        self._reparse()
+        selected = [s for s in self.segs if s["_line"] in self.selected_lines]
+        if not selected or len(selected)!=len(self.selected_lines):
+            self.status.set("请选中已定时的字幕再复制")
+            return "break"
+        rows = {r["line"]:r for r in self.rows}
+        data = self.cue_data()
+        first = selected[0]["t0"]
+        self._copied_cues = [
+            (round(segment["t0"]-first,3),rows[segment["_line"]]["text"],rows[segment["_line"]]["suffix"],
+             deepcopy({**data.get(str(segment["_line"]),{}),"duration":segment["dur"]}))
+            for segment in selected
+        ]
+        self.status.set(f"已复制 {len(selected)} 句，可在时间轴空白处粘贴")
+        return "break"
+
+    def paste_cues(self,point=None):
+        copied = getattr(self,"_copied_cues",None)
+        if self.beat_mode or not copied:
+            return "break"
+        self.cue_panel.flush()
+        self.preview_stop()
+        self._reparse()
+        target = round(self.playhead if point is None else point,3)
+        offset = self.offset_value()
+        if self.offset_error or target<offset or target<0:
+            self.status.set("当前位置无法粘贴字幕")
+            return "break"
+        end = max(round(target+delta+item["duration"],3) for delta,_,_,item in copied)
+        limit = self.info["dur"]
+        if ((limit and end>limit) or
+                any(s["t0"]<end-.0005 and s["t0"]+s["dur"]>target+.0005 for s in self.segs)):
+            self.status.set("粘贴范围越界或已有字幕，请移到空档")
+            return "break"
+        self.commit_edit()
+        source = self.lyric.get("1.0","end-1c")
+        raw = source.split("\n") if source else []
+        following = next((s for s in self.segs if s["t0"]>=target),None)
+        line = following["_line"] if following else len(raw)+1
+        data = self.cue_data()
+        previous = next((s for s in reversed(self.segs) if s["t0"]<target),None)
+        if previous:
+            self.keep_duration(data,previous)
+        remapped = {str(int(k)+(len(copied) if int(k)>=line else 0)):v for k,v in data.items()}
+        raw[line-1:line-1] = [""]*len(copied)
+        self.lyric.replace("1.0","end-1c","\n".join(raw))
+        lines = set()
+        for n,(delta,body,suffix,item) in enumerate(copied,line):
+            self.set_line_time(n,round(target+delta-offset,3),body,suffix)
+            remapped[str(n)] = deepcopy(item)
+            lines.add(n)
+        self.finish_cue_timing(remapped,lines,line)
+        self.status.set(f"已粘贴 {len(lines)} 句")
+        return "break"
+
+    def split_clip(self):
+        if self.beat_mode or len(self.selected_lines)>1:
             return
         self.preview_stop()
         self._reparse()
@@ -366,12 +706,19 @@ class TimelineMixin:
                 break
             self.commit_edit()
             line=self._line
+            original = self.cue_data()
+            data = {str(int(k)+(int(k)>line)):v for k,v in original.items()}
+            item = deepcopy(data.get(str(line),{}))
+            right = deepcopy(item)
+            if "duration" in item:
+                item["duration"] = round(t-s["t0"],3)
+                right["duration"] = round(s["t0"]+s["dur"]-t,3)
+            if item:
+                data[str(line)] = item
+                data[str(line+1)] = right
             self.set_line_time(line,r["t0"],txt[:k].rstrip(),left_suffix)
-            stamp=self.api.fmt_mmss(t-self.offset_value())
-            self.lyric.insert(f"{line}.end",f"\n[{stamp}] "+txt[k:].lstrip()+right_suffix)
-            self._jump_to(line+1)
-            self.commit_edit()
-            self._pv_paused_at=None
-            self.redraw_editor()
+            self.lyric.insert(f"{line}.end","\n")
+            self.set_line_time(line+1,round(t-self.offset_value(),3),txt[k:].lstrip(),right_suffix)
+            self.finish_cue_timing(data,{line+1},line+1)
             return
         self.status.set("请将播放头放在至少有两个字的本句中间")
