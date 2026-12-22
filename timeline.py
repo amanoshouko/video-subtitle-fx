@@ -322,6 +322,7 @@ class TimelineMixin:
                 menu.add_command(label="复制样式",command=self.copy_cue_style)
             if getattr(self,"_copied_cue_style",None):
                 menu.add_command(label="粘贴样式",command=self.paste_cue_style)
+                menu.add_command(label="选择性粘贴样式",command=self.paste_cue_style_parts)
             menu.add_command(label="删除所选字幕",command=self.delete_cues)
         menu.tk_popup(event.x_root,event.y_root)
 

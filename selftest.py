@@ -1477,6 +1477,91 @@ def verify_cue_editing(app):
         ok("逐句导出通过边距和空帧检查")
 
 
+def verify_style_reuse(app):
+    from pathlib import Path
+    from unittest.mock import patch
+    import style_bank
+    from gallery import preset_sample
+
+    print("\n[风格复用] 选择性粘贴与个人模板")
+    app.lyric.replace("1.0","end-1c","1 星影\n3 青空 @拍=0.5\n5 光音 @拍=0.7")
+    app._cue_data = {}
+    app._cue_text = app.lyric.get("1.0","end-1c")
+    app.redraw_editor()
+    app.select_cue(1)
+    app.apply_cue_style(card="电影",fields={"pos_y":".45","vertical":True,"size":"120","motion":"滑入"})
+    app.copy_cue_style()
+    app.select_cue(2)
+    app.apply_cue_style(card="极简",fields={"pos_y":".67","size":"59"})
+    app.select_cue(3)
+    app.apply_cue_style(card="盗作 Live · 副歌",fields={"size":"84","cut_mode":"逐字打点"})
+    app.select_cue(2,4)
+    original = app.project_data()
+    partial = app.paste_cue_style_parts()
+    partial.groups["位置与排版"].set(True)
+    partial.update_summary()
+    summary = str(partial.summary.cget("text"))
+    check("选择性粘贴显示目标和不适用字段",partial.apply_button.instate(("!disabled",))
+          and "不适用" in summary,summary)
+    partial.apply()
+    p = [G.prepare_segment(s,app.style.get(),app.params())["params"] for s in app.segs]
+    check("只粘贴排版到多句，保留自己的入场、字号和拍点",
+          p[1]["y"]==.45 and p[1]["motion"]=="逐字" and p[1]["size"]==59 and p[1]["beats"]==[.5]
+          and p[2]["y"]==.45 and p[2]["motion"]=="大字" and p[2]["size"]==84 and p[2]["beats"]==[.7])
+    app.undo()
+    check("一次撤销恢复所有目标的参数",app.project_data()==original)
+    changes, skipped = app.apply_cue_components(app._copied_cue_style,["字体与字形"],{3})
+    check("像素字号不会粘给副歌百分比字号","size" in skipped[3] and "size" not in changes.get(3,{})
+          and app.cue_style(app.rows[2])["size"]=="84")
+    pixels = app._copied_cue_style
+    changes,skips = app.apply_cue_components(pixels,["入场与退场"],{2})
+    result = app.cue_style(app.rows[1])
+    check("只粘贴动效可在其他模板上组合",changes[2]["motion"]=="滑入"
+          and result["collection"]=="极简" and result["size"]=="59")
+    check("新工程写入模板固定标识并兼容原显示名",
+          app.cue_data()["1"]["card_id"]=="cinema"
+          and style_bank.card_name({"card_id":"cinema","card":"早期电影名"})=="电影"
+          and style_bank.card_name({"card":"电影"})=="电影")
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        app.preset_path=Path(folder)/"presets.json"
+        app.select_cue(1)
+        manager = app.manage_style_presets((1,))
+        with patch("style_presets.simpledialog.askstring",return_value="暖白排版"):
+            manager.save()
+        bank = app.read_presets()
+        check("个人模板可在管理器保存并真实绘制样张",
+              "暖白排版" in bank and manager.selected_name()=="暖白排版"
+              and ink_of(preset_sample(app,bank["暖白排版"],"青空"))>10)
+        with patch("style_presets.simpledialog.askstring",return_value="暖白竖排"):
+            manager.rename()
+        check("模板重命名保持参数",app.read_presets()=={"暖白竖排":bank["暖白排版"]})
+        manager.destroy()
+        app.select_cue(2)
+        manager = app.manage_style_presets((2,))
+        manager.apply()
+        check("套用个人模板只修改目标句并显示模板名称",
+              app.cue_data()["2"]["preset_name"]=="暖白竖排"
+              and app.cue_style(app.rows[1])["size"]=="120" and app.cue_style(app.rows[2])["size"]=="84")
+        active = app.cue_style(app.rows[1])
+        manager = app.manage_style_presets((1,))
+        app.apply_cue_style(fields={"size":"96"},lines=[1])
+        with patch("style_presets.messagebox.askyesno",return_value=True):
+            manager.update_preset()
+            check("更新模板保持已套用句的快照",
+                  app.read_presets()["暖白竖排"]["size"]=="96" and app.cue_style(app.rows[1])==active)
+            manager.delete()
+        manager.destroy()
+        check("删除模板后工程仍保存样式和拍点",not app.read_presets()
+              and app.cue_style(app.rows[1])==active and app.segs[1]["params"]["beats"]==[.5])
+        archive = Path(folder)/"style.json"
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=str(archive)):
+            app.save_project(True)
+        with patch.object(G.filedialog,"askopenfilename",return_value=str(archive)):
+            app.open_project()
+        check("个人模板删除后重开工程仍可还原快照",
+              app.cue_style(app.rows[1])==active and app.cue_data()["2"]["preset_name"]=="暖白竖排")
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     print("=" * 62)
@@ -1488,7 +1573,7 @@ def main():
     print("\n[0/6] 导入与语法")
     try:
         import ast
-        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "theme.py", "style_bank.py", "gallery.py", "cue_inspector.py", "selftest.py"] + [os.path.join("scripts", x)
+        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "theme.py", "style_bank.py", "style_presets.py", "gallery.py", "cue_inspector.py", "selftest.py"] + [os.path.join("scripts", x)
                                for x in os.listdir("scripts") if x.endswith(".py")]:
             ast.parse(open(f, encoding="utf-8").read())
         ok("全部 .py 语法正确")
@@ -1532,7 +1617,8 @@ def main():
               ("手写工作台",lambda: verify_pen_studio(app)),
               ("风格库",lambda: verify_gallery(app)),
               ("盗作 Live",lambda: verify_live_profiles(app)),
-              ("逐句剪辑",lambda: verify_cue_editing(app))]
+              ("逐句剪辑",lambda: verify_cue_editing(app)),
+              ("风格复用",lambda: verify_style_reuse(app))]
     timings = []
     try:
         for name, fn in stages:

@@ -354,7 +354,8 @@ class StudioMixin(TimelineMixin):
                 stamp=("−" if t<0 else "")+self.api.fmt_mmss(abs(t))
             c.create_text(18,y+16,text=stamp,
                           anchor="w",font=MONO,fill=P.ACCENT if hot else P.FG_DIM)
-            card = self._cue_data.get(str(r["line"]),{}).get("card") if hasattr(self,"_cue_data") else None
+            entry = self._cue_data.get(str(r["line"]),{}) if hasattr(self,"_cue_data") else {}
+            card = entry.get("preset_name") or style_bank.card_name(entry)
             mark = card or r["style"]
             if mark and mark!="D":
                 c.create_text(w-12,y+16,text=mark,fill=P.ACCENT,font=MONO,anchor="e")
@@ -416,6 +417,7 @@ class StudioMixin(TimelineMixin):
             menu.add_command(label="粘贴到播放头",command=self.paste_cues)
         if getattr(self,"_copied_cue_style",None):
             menu.add_command(label="粘贴样式",command=self.paste_cue_style)
+            menu.add_command(label="选择性粘贴样式",command=self.paste_cue_style_parts)
         menu.add_command(label="更换风格",command=lambda:self.show_gallery(tuple(self.selected_lines)))
         menu.add_command(label="删除所选字幕",command=self.delete_cues)
         menu.tk_popup(event.x_root,event.y_root)
@@ -693,6 +695,9 @@ class StudioMixin(TimelineMixin):
         self.pause_for_edit()
         if lines is None and self.cue_scope:
             lines = tuple(self.selected_lines)
+        if lines is not None and not lines:
+            self.status.set("请先选中要套用风格的字幕")
+            return
         self.gallery=Gallery(self,lines)
         return self.gallery
 
@@ -1087,6 +1092,7 @@ class StudioMixin(TimelineMixin):
         self.preset_combo.pack(side="left",expand=True,fill="x")
         self.preset_combo.bind("<<ComboboxSelected>>",lambda e:self.apply_preset())
         button(f,"存为预设",self.save_preset)
+        button(f,"管理",self.manage_style_presets)
         route_scroll(c)
 
     def refresh_cue_panel(self):
