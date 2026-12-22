@@ -1,7 +1,11 @@
 """字幕工具的编辑命令、工程、样式预设和字体菜单。"""
 import json
+import math
 import os
 import tempfile
+from collections import Counter
+from copy import deepcopy
+from difflib import SequenceMatcher
 import style_bank
 import tkinter as tk
 from pathlib import Path
@@ -44,6 +48,10 @@ class EditorMixin:
         self._restoring = False
         self._undo, self._redo = [], []
         self._live_profiles = {}
+        self._cue_data = {}
+        self._cue_text = self.lyric.get("1.0","end-1c")
+        self.selected_lines = set()
+        self._history_selection = set()
         self._last = self.snapshot()
         self._saved = self.project_data()
         self._cursor = "1.0"
@@ -75,15 +83,151 @@ class EditorMixin:
 
     def read_line(self, event=None):
         self._line = int(self.lyric.index("insert").split(".")[0])
+        if self._line not in self.selected_lines or event is not None:
+            self.selected_lines = {self._line}
         if self.lyric.get("1.0","end-1c") == self._last["lyrics"]:
             self._cursor = self.lyric.index("insert")
         line = self.lyric.get(f"{self._line}.0", f"{self._line}.end")
         _,_,style,params,_ = self.split_suffix(line)
         self.line_style.set(style or "跟随全局")
         self.draw_rows(True)
-        self.line_title.set(f"第 {self._line} 行  ·  留空跟随全局")
         for k,v in self.line_fields.items():
             v.set(str(params.get(k,"")))
+        self.refresh_cue_panel()
+
+    def cue_data(self):
+        text = self.lyric.get("1.0","end-1c")
+        if text != self._cue_text and self._cue_data:
+            old, new = self._cue_text.split("\n"), text.split("\n")
+            remapped = {}
+            old_times = [self.api.match_time(line)[0] for line in old]
+            new_times = [self.api.match_time(line)[0] for line in new]
+            old_counts, new_counts = Counter(old_times), Counter(new_times)
+            for op, a, b, c, d in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+                # One-to-one replacements include time, text and legacy tag edits.
+                if op == "equal" or (op == "replace" and b-a == d-c == 1):
+                    pairs = zip(range(a,b),range(c,d))
+                else:
+                    # 批量改歌词时，用未发生变化的唯一时间戳识别原句。
+                    by_time = {new_times[i]:i for i in range(c,d)
+                               if new_times[i] is not None and new_counts[new_times[i]]==1}
+                    pairs = ((i,by_time[old_times[i]]) for i in range(a,b)
+                             if old_counts[old_times[i]]==1 and old_times[i] in by_time)
+                for source, target in pairs:
+                    if str(source+1) in self._cue_data and self.api.scan_lyric_lines(new[target]):
+                        remapped[str(target+1)] = self._cue_data[str(source+1)]
+            lost = len(self._cue_data)-len(remapped)
+            self._cue_data = remapped
+            if lost:
+                self.log(f"原文编辑后有 {lost} 句的逐句设置无法匹配。可撤销后使用逐句列表编辑。")
+        self._cue_text = text
+        return self._cue_data
+
+    def cue_style(self, row, data=None, base=None, profiles=None):
+        if data is None:
+            data = self.cue_data().get(str(row["line"]), {})
+        if base is None:
+            base = self.style_state()
+        if profiles is None:
+            profiles = self.live_profiles(base)
+        card = data.get("card")
+        legacy = row.get("style")
+        section = style_bank.LIVE_SECTIONS.get(card) if card else legacy if legacy in style_bank.LIVE_CARDS else None
+        result = dict(base)
+        if section:
+            result.update(profiles.get(section) or style_bank.patch(style_bank.LIVE_CARDS[section],self.api))
+        elif card:
+            family = "手写" if card in self.api.PENS else card
+            result.update(style_bank.patch(family,self.api))
+            result.update(self.api.PENS.get(card, {}))
+        elif legacy:
+            result["style"] = legacy
+        for short, key in (("x","pos_x"),("y","pos_y"),("size","size")):
+            if short in row["params"]:
+                result[key] = str(row["params"][short])
+        result.update(data.get("fields",{}))
+        return result
+
+    def apply_cue_style(self, card=None, fields=None, *, reset=False, reset_key=None, lock=False, lines=None):
+        if self.beat_mode:
+            return
+        lines = self.selected_lines if lines is None else set(lines)
+        rows = [r for r in self.api.scan_lyric_lines(self.lyric.get("1.0","end-1c")) if r["line"] in lines]
+        if not rows:
+            return
+        self.pause_for_edit()
+        self.commit_edit()
+        data = self.cue_data()
+        for r in rows:
+            key = str(r["line"])
+            item = deepcopy(data.get(key, {}))
+            if card is not None:
+                old_card = item.get("card", "")
+                saved = item.setdefault("variants", {})
+                old_fields = item.pop("fields", {})
+                saved[old_card] = old_fields
+                kept = {k:v for k,v in old_fields.items() if k in ("pos_x","pos_y")}
+                kept.update(saved.get(card, {}))
+                if card:
+                    item["card"] = card
+                else:
+                    item.pop("card",None)
+                    if r["style"]:
+                        line = r["line"]
+                        raw = self.lyric.get(f"{line}.0",f"{line}.end")
+                        body,_,_,params,_ = self.split_suffix(raw)
+                        suffix = self.api.beat_suffix(params.get("beats",[]))
+                        suffix += "".join(f" @{k}={params[k]}" for k in ("x","y","size") if k in params)
+                        self.lyric.replace(f"{line}.0",f"{line}.end",body+suffix)
+                item["fields"] = kept
+            if reset:
+                item.pop("fields",None)
+                item.pop("variants",None)
+            if reset_key and "fields" in item:
+                item["fields"].pop(reset_key,None)
+                if not item["fields"]:
+                    item.pop("fields")
+            if lock:
+                state = self.cue_style(r,item)
+                item["fields"] = {k:state[k] for k in STYLE_KEYS+("ink","accent") if k!="overlap"}
+            if fields:
+                item.setdefault("fields",{}).update(fields)
+            if item:
+                data[key] = item
+            else:
+                data.pop(key,None)
+        self._cue_text = self.lyric.get("1.0","end-1c")
+        self.commit_edit()
+        self.redraw_editor()
+
+    def apply_cue_preset(self, preset):
+        fields = {k:preset[k] for k in STYLE_KEYS+("ink","accent") if k!="overlap"}
+        self.apply_cue_style(fields=fields)
+
+    def copy_cue_style(self):
+        self.cue_panel.flush()
+        rows = self.api.scan_lyric_lines(self.lyric.get("1.0","end-1c"))
+        selected = [r for r in rows if r["line"] in self.selected_lines]
+        if len(selected)==1:
+            self._copied_cue_style = deepcopy(self.cue_style(selected[0]))
+            self.status.set("已复制本句样式")
+
+    def paste_cue_style(self):
+        if getattr(self,"_copied_cue_style",None):
+            self.apply_cue_preset(self._copied_cue_style)
+
+    def edit_shared_profile(self, section, fields):
+        if self.beat_mode:
+            return
+        self.commit_edit()
+        state = self.snapshot()
+        profile = dict(state["live_profiles"].get(section) or
+                       {**self.style_state(),**style_bank.patch(style_bank.LIVE_CARDS[section],self.api)})
+        profile.update(fields)
+        state["live_profiles"][section] = profile
+        if state["params"]["collection"] == style_bank.LIVE_CARDS[section]:
+            state["params"].update(profile)
+        self.restore_preset(state)
 
     def apply_line(self):
         if self.beat_mode:
@@ -127,8 +271,11 @@ class EditorMixin:
     def snapshot(self):
         params = {k:getattr(self,k).get() for k in STYLE_KEYS + TIMING_KEYS}
         params.update(ink=list(self.ink), accent=list(self.accent))
-        return {"lyrics":self.lyric.get("1.0","end-1c"), "params":params,
-                "live_profiles":self.live_profiles(params)}
+        state = {"lyrics":self.lyric.get("1.0","end-1c"), "params":params,
+                 "live_profiles":self.live_profiles(params)}
+        if self.cue_data():
+            state["cues"] = deepcopy(self._cue_data)
+        return state
 
     def text_changed(self, event):
         if self.lyric.edit_modified():
@@ -149,16 +296,19 @@ class EditorMixin:
         changed = self.commit_edit()
         if changed and not self.beat_mode:
             self.redraw_editor(update_line=text_changed)
+            if not text_changed:
+                self.refresh_cue_panel()
 
     def commit_edit(self):
         cur = self.snapshot()
         changed = cur != self._last
         if changed:
-            self._undo.append((self._last, self._cursor))
+            self._undo.append((self._last, self._cursor, set(self._history_selection)))
             del self._undo[:-80]
             self._redo.clear()
             self._last = cur
         self._cursor = self.lyric.index("insert")
+        self._history_selection = set(self.selected_lines)
         return changed
 
     def redraw_editor(self, update_line=True):
@@ -215,7 +365,7 @@ class EditorMixin:
                     or profile["collection"]!=style_bank.LIVE_CARDS[section]):
                 raise ValueError("盗作 Live 主副歌参数不匹配")
 
-    def restore(self, state, cursor="1.0"):
+    def restore(self, state, cursor="1.0", selection=None):
         self._restoring = True
         try:
             p = state["params"]
@@ -238,6 +388,10 @@ class EditorMixin:
                 self.lyric.replace("1.0","end-1c",state["lyrics"])
             self.lyric.mark_set("insert",cursor)
             self.lyric.see("insert")
+            self._cue_data = deepcopy(state.get("cues",{}))
+            self._cue_text = state["lyrics"]
+            self.selected_lines = {int(cursor.split(".")[0])} if selection is None else set(selection)
+            self._history_selection = set(self.selected_lines)
             self._last = self.snapshot()
             self._cursor = self.lyric.index("insert")
         finally:
@@ -248,9 +402,10 @@ class EditorMixin:
         if self.beat_mode:
             self.status.set("点拍中按 Backspace 退一句")
             return
+        self.cue_panel.flush()
         self.commit_edit()
         if src:
-            dest.append((self._last,self._cursor))
+            dest.append((self._last,self._cursor,set(self.selected_lines)))
             self.restore(*src.pop())
 
     def undo(self):
@@ -260,10 +415,13 @@ class EditorMixin:
         self.history(self._redo,self._undo)
 
     def project_data(self):
-        return dict(self.snapshot(), format="subtitle-studio/1", video=self.video.get(),
+        state = self.snapshot()
+        version = "subtitle-studio/2" if "cues" in state else "subtitle-studio/1"
+        return dict(state, format=version, video=self.video.get(),
                     output={k:getattr(self,k).get() for k in OUTPUT_KEYS})
 
     def save_project(self, save_as=False):
+        self.cue_panel.flush()
         path = None if save_as else self.project_path
         if not path:
             path = filedialog.asksaveasfilename(title="保存工程", defaultextension=".json",
@@ -284,6 +442,7 @@ class EditorMixin:
         return True
 
     def can_leave(self):
+        self.cue_panel.flush()
         if self.project_data() == self._saved:
             return True
         choice = messagebox.askyesnocancel("工程尚未保存","保存当前修改吗？")
@@ -298,11 +457,12 @@ class EditorMixin:
             return
         try:
             data = json.loads(Path(path).read_text("utf-8-sig"))
-            if (not isinstance(data,dict) or data.get("format")!="subtitle-studio/1"
+            if (not isinstance(data,dict) or data.get("format") not in ("subtitle-studio/1","subtitle-studio/2")
                     or not isinstance(data.get("lyrics"),str) or not isinstance(data.get("video"),str)):
                 raise ValueError("请选择由「保存工程」生成的 JSON")
             self.validate_settings(data.get("params"), STYLE_KEYS+TIMING_KEYS)
             self.validate_profiles(data)
+            self.validate_cue_data(data)
             self.validate_settings(data.get("output"), OUTPUT_KEYS)
         except (ValueError,OSError,TypeError) as e:
             messagebox.showerror("工程未打开",str(e))
@@ -341,6 +501,28 @@ class EditorMixin:
         self.title(f"{Path(path).stem}  ·  字幕工具")
         self._undo.clear()
         self._redo.clear()
+
+    def validate_cue_data(self, data):
+        cues = data.get("cues",{})
+        if not isinstance(cues,dict):
+            raise ValueError("本句设置格式不正确")
+        count = len(data["lyrics"].split("\n"))
+        for line, item in cues.items():
+            if not line.isdecimal() or not 1 <= int(line) <= count or not isinstance(item,dict):
+                raise ValueError("本句设置没有对应歌词")
+            if "card" in item and item["card"] not in (*style_bank.CARDS,*self.api.PENS):
+                raise ValueError("未知的本句风格")
+            if "duration" in item:
+                value = item["duration"]
+                if type(value) not in (int,float) or not math.isfinite(value) or value <= 0:
+                    raise ValueError("本句时长无效")
+            variants = item.get("variants",{})
+            if not isinstance(variants,dict):
+                raise ValueError("本句风格设置无效")
+            for fields in (item.get("fields",{}), *variants.values()):
+                if not isinstance(fields,dict) or fields.keys()-set(STYLE_KEYS+("ink","accent")):
+                    raise ValueError("本句参数无效")
+                self.validate_settings({**data["params"],**fields},STYLE_KEYS)
 
     def read_presets(self):
         if not self.preset_path.exists():
@@ -415,7 +597,7 @@ class EditorMixin:
 
     def restore_preset(self,state):
         if state != self._last:
-            self._undo.append((self._last,self._cursor))
+            self._undo.append((self._last,self._cursor,set(self.selected_lines)))
             del self._undo[:-80]
             self._redo.clear()
             self.restore(state,self._cursor)

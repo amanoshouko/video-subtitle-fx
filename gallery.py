@@ -32,11 +32,12 @@ def sample(app,name):
 
 
 class Gallery(tk.Toplevel):
-    def __init__(self,app):
+    def __init__(self,app,lines=None):
         super().__init__(app)
         self.withdraw()
         self.app=app
-        self.title("字幕工具   ·   风格库")
+        self.lines = lines
+        self.title("风格库 · 工程样式" if lines is None else f"风格库 · 所选 {len(lines)} 句")
         self.transient(app)
         self.configure(bg=P.BG)
         self.resizable(False,False)
@@ -134,7 +135,10 @@ class Gallery(tk.Toplevel):
             self.active=None
 
     def choose(self,name):
-        self.app.apply_collection(name)
+        if self.lines is None:
+            self.app.apply_collection(name)
+        else:
+            self.app.apply_cue_style(card=name,lines=self.lines)
         self.destroy()
 
     def destroy(self):

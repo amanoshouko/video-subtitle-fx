@@ -1358,6 +1358,125 @@ def verify_live_profiles(app):
         check("自定义打字、退格和逐字打点导出与预览一致",all(matches))
 
 
+def verify_cue_editing(app):
+    from pathlib import Path
+    from unittest.mock import patch
+    print("\n[逐句剪辑] 独立样式、多选、调时和工程重开")
+    app.video.set("")
+    app.offset.set("0")
+    app.info = dict(w=640,h=360,fps=25.,dur=12.)
+    app.overlap.set("0")
+    app.apply_collection("盗作 Live · 主歌")
+    app._live_profiles = {}
+    app.lyric.replace("1.0","end-1c","1 夜空\n3 光影 @拍=0.6\n5 光影 @拍=0.6\n7 窓辺")
+    app.lyric.mark_set("insert","1.0")
+    app.redraw_editor()
+    app.select_cue(2)
+    panel = app.cue_panel
+    panel.card.set("盗作 Live · 副歌")
+    panel.choose()
+    panel.begin("size")
+    panel.values["size"].set("84")
+    app.select_cue(3)
+    panel.card.set("盗作 Live · 副歌")
+    panel.choose()
+
+    def resolved(i):
+        return G.prepare_segment(app.segs[i],app.style.get(),app.params())
+
+    first,second = resolved(1),resolved(2)
+    check("选句切换提交给原句，两句副歌保留独立字号",
+          first["params"]["size"]==84 and second["params"]["size"]==72 and app.cue_scope)
+    app.select_cue(2)
+    app.apply_cue_style(lock=True)
+    app.edit_shared_profile("副歌",{"ink":[80,150,245]})
+    check("共享修改绕过设为独立的副歌",resolved(1)["params"]["color"]!=(80,150,245)
+          and resolved(2)["params"]["color"]==(80,150,245))
+    app.apply_cue_style(card="月光 Live")
+    check("更换月光后只改变本句",resolved(1)["params"].get("moonlight") and resolved(2)["params"]["motion"]=="大字")
+    app.apply_cue_style(card="盗作 Live · 副歌")
+    check("切回副歌恢复本句字号和逐字拍点",
+          resolved(1)["params"]["size"]==84 and resolved(1)["params"]["beats"]==[.6])
+    from types import SimpleNamespace
+    app.start_sec = 0
+    app._tl_redraw()
+    end = app.segs[1]["t0"]+app.segs[1]["dur"]
+    left,_,_ = next(clip for clip in app.clips if clip[2]==1)
+    track_y = (app.rule_h+app.audio_y)/2
+    app._tl_press(SimpleNamespace(x=left,y=track_y,state=0))
+    app._tl_release(SimpleNamespace(x=left+.2*app.pps,y=track_y,state=0))
+    check("拖左端固定结束和后续拍点",app.segs[1]["t0"]==3.2
+          and abs(sum(app.segs[1][k] for k in ("t0","dur"))-end)<.001
+          and resolved(1)["params"]["beats"]==[.4])
+    app.trim_cue(1,"end",3.5)
+    check("拖右端不会裁掉已有拍点",app.segs[1]["t0"]==3.2 and abs(app.segs[1]["dur"]-.44)<.001)
+    app.undo()
+    app.undo()
+    app.select_cue(2)
+    app.select_cue(3,4)
+    original = app.project_data()
+    app.move_cues(1,3.2,app.selected_lines)
+    check("多选平移保留时长、间隔与未选句时间",len(app.selected_lines)==2
+          and [s["t0"] for s in app.segs]==[1.,3.2,5.2,7.]
+          and resolved(1)["params"]["beats"]==[.6] and app.segs[1]["dur"]==2.)
+    app.undo()
+    check("一次撤销还原整组及原选区",app.project_data()==original and app.selected_lines=={2,3})
+    app.apply_cue_style(fields={"ink":[220,220,220]})
+    check("批量只改颜色并保留各句字号",all(resolved(i)["params"]["color"]==(220,220,220) for i in (1,2))
+          and resolved(1)["params"]["size"]!=resolved(2)["params"]["size"])
+    app.select_cue(2)
+    app.delete_cues()
+    check("中间删除留白且相同歌词仍关联原样式",
+          [s["t0"] for s in app.segs]==[1.,5.,7.] and app.segs[0]["dur"]==2.
+          and resolved(1)["params"]["size"]==72)
+    app.playhead = 3.5
+    with patch("timeline.simpledialog.askstring",return_value="間奏"):
+        app.insert_at_playhead()
+    check("在播放头处添加并自动插回正确顺序",app.segs[1]["t0"]==3.5 and app.segs[1]["text"]=="間奏"
+          and app.segs[1]["dur"]==1.5)
+    app.apply_cue_style(card="电影",fields={"size":"38","pos_y":".5","motion":"静态"})
+    app.reorder_cue(1)
+    check("排序交换时段，样式与拍点跟随正文",app.segs[2]["text"]=="間奏"
+          and resolved(2)["params"]["size"]==38 and resolved(1)["params"]["beats"]==[.6])
+    app.undo()
+    app.select_cue(2)
+    app.copy_cues()
+    app.paste_cues(10.)
+    check("复制到空档时保留时长与样式",app.segs[-1]["t0"]==10. and app.segs[-1]["dur"]==1.5
+          and resolved(-1)["params"]["size"]==38)
+    app.apply_cue_style(fields={"size":"41"})
+    check("副本样式修改独立于原句",resolved(1)["params"]["size"]==38 and resolved(-1)["params"]["size"]==41)
+    app.undo()
+    app.undo()
+    text = app.lyric.get("1.0","end-1c")
+    app.lyric.replace("1.0","end-1c",text.replace("間奏","夜明け").replace("光影","星空"))
+    app.commit_edit()
+    app.redraw_editor()
+    check("批量改原文保留同一时间的逐句参数",resolved(1)["params"]["size"]==38
+          and resolved(2)["params"]["beats"]==[.6] and app.segs[1]["text"]=="夜明け")
+    app.undo()
+    expected = app.project_data()
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path = Path(folder)/"cues.json"
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=str(path)):
+            app.save_project(True)
+        with patch.object(G.filedialog,"askopenfilename",return_value=str(path)):
+            app.open_project()
+        check("新版工程往返保存逐句风格与显式时长",
+              app.project_data()==expected and app.segs[1]["dur"]==1.5 and resolved(1)["params"]["size"]==38)
+        out = G.render_job(dict(video="",segs=app.segs,w=640,h=360,fps=10,start=3.5,end=4.,
+            style=app.style.get(),params=app.params(),font=app.font_path(),name="cue",out_dir=folder,
+            formats=["png","prores"]))
+        with Image.open(Path(out["png"])/"sub_0001.png") as image:
+            ref = resolved(1)
+            preview = render_one(ref["text"],ref["style"],ref["params"],640,360,t=3.5,t0=3.5,dur=1.5)
+            check("逐句参数的透明导出匹配预览",image.tobytes()==preview.tobytes() and
+                  image.getpixel((0,0))[3]==0 and ink_of(image)>100 and Path(out["prores"]).stat().st_size>1000)
+        subprocess.run([sys.executable,os.path.join(G.SKILL,"scripts","check.py"),"--dir",out["png"],
+                        "--margin","16"],check=True,capture_output=True)
+        ok("逐句导出通过边距和空帧检查")
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     print("=" * 62)
@@ -1369,7 +1488,7 @@ def main():
     print("\n[0/6] 导入与语法")
     try:
         import ast
-        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "theme.py", "style_bank.py", "gallery.py", "selftest.py"] + [os.path.join("scripts", x)
+        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "theme.py", "style_bank.py", "gallery.py", "cue_inspector.py", "selftest.py"] + [os.path.join("scripts", x)
                                for x in os.listdir("scripts") if x.endswith(".py")]:
             ast.parse(open(f, encoding="utf-8").read())
         ok("全部 .py 语法正确")
@@ -1412,7 +1531,8 @@ def main():
               ("工作台", lambda: verify_studio(app)),
               ("手写工作台",lambda: verify_pen_studio(app)),
               ("风格库",lambda: verify_gallery(app)),
-              ("盗作 Live",lambda: verify_live_profiles(app))]
+              ("盗作 Live",lambda: verify_live_profiles(app)),
+              ("逐句剪辑",lambda: verify_cue_editing(app))]
     timings = []
     try:
         for name, fn in stages:
