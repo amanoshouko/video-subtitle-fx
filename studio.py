@@ -1120,6 +1120,11 @@ class StudioMixin(TimelineMixin):
         f=ttk.Frame(win,padding=24)
         f.pack(expand=True,fill="both")
         label(row(f),"导出字幕",style="Brand.TLabel")
+        r=row(f,gap=6)
+        self.range_export_check=ttk.Checkbutton(r,text="只导出所选区间",variable=self.export_region)
+        self.range_export_check.pack(side="left")
+        label(r,"",textvariable=self.range_label)
+        self.update_range_label()
         for name,var in (("输出目录",self.out_dir),("文件名",self.name)):
             r=row(f,gap=9)
             label(r,name,width=9)

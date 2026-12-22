@@ -6,6 +6,7 @@ import tempfile
 from collections import Counter
 from copy import deepcopy
 from difflib import SequenceMatcher
+from music_sync import validate_music
 import style_bank
 import tkinter as tk
 from pathlib import Path
@@ -335,6 +336,9 @@ class EditorMixin:
                  "live_profiles":self.live_profiles(params)}
         if self.cue_data():
             state["cues"] = deepcopy(self._cue_data)
+        music = self.music_snapshot()
+        if music:
+            state["music"] = music
         return state
 
     def text_changed(self, event):
@@ -450,6 +454,7 @@ class EditorMixin:
             self.lyric.see("insert")
             self._cue_data = deepcopy(state.get("cues",{}))
             self._cue_text = state["lyrics"]
+            self.restore_music(state.get("music",{}))
             self.selected_lines = {int(cursor.split(".")[0])} if selection is None else set(selection)
             self._history_selection = set(self.selected_lines)
             self._last = self.snapshot()
@@ -476,7 +481,7 @@ class EditorMixin:
 
     def project_data(self):
         state = self.snapshot()
-        version = "subtitle-studio/2" if "cues" in state else "subtitle-studio/1"
+        version = "subtitle-studio/2" if "cues" in state or "music" in state else "subtitle-studio/1"
         return dict(state, format=version, video=self.video.get(),
                     output={k:getattr(self,k).get() for k in OUTPUT_KEYS})
 
@@ -523,6 +528,7 @@ class EditorMixin:
             self.validate_settings(data.get("params"), STYLE_KEYS+TIMING_KEYS)
             self.validate_profiles(data)
             self.validate_cue_data(data)
+            validate_music(data.get("music",{}))
             self.validate_settings(data.get("output"), OUTPUT_KEYS)
         except (ValueError,OSError,TypeError) as e:
             messagebox.showerror("工程未打开",str(e))
@@ -530,6 +536,8 @@ class EditorMixin:
         if not self.can_leave():
             return
         self.preview_stop()
+        self.loop_region.set(False)
+        self.export_region.set(False)
         if self.audio_open:
             self.beat_end()
         self._pv_paused_at = None

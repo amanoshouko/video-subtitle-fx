@@ -1562,6 +1562,161 @@ def verify_style_reuse(app):
               app.cue_style(app.rows[1])==active and app.cue_data()["2"]["preset_name"]=="暖白竖排")
 
 
+def verify_music_sync(app):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from music_sync import validate_music
+
+    print("\n[音乐同步] 段落标记、区间循环、试导出和副歌复用")
+    app.video.set("")
+    app.info = dict(w=640,h=360,fps=25.,dur=20.)
+    app.offset.set("0")
+    app.overlap.set("0")
+    app.lyric.replace("1.0","end-1c","1.4 光音 @副歌 @拍=0.4\n3 夜空 @主歌\n14.4 雨 @D\n17.4 星 @D")
+    app._cue_text = app.lyric.get("1.0","end-1c")
+    app._cue_data = {str(i):{"duration":1.} for i in range(1,5)}
+    app.restore_music({})
+    app.lyric.mark_set("insert","1.0")
+    app.redraw_editor()
+    app.start_sec = 0.
+    app._tl_redraw()
+    app.add_marker("前奏",.5)
+    app.add_marker("副歌",2.)
+    app.add_marker("副歌 A",2.)
+    app.undo()
+    check("段落标记可重命名并撤销",app.song_markers==[{"time":.48,"label":"前奏"},{"time":2.,"label":"副歌"}])
+    app.delete_marker(2.)
+    app.undo()
+    marker_x = app._x(2.)+1
+    event = SimpleNamespace(x=marker_x,y=9,state=0)
+    app._tl_press(event)
+    app._tl_release(event)
+    check("点击标记定位且保留所选字幕",app._pv_paused_at==2. and app.selected_lines=={1})
+    app._tl_press(SimpleNamespace(x=app._x(1.),y=24,state=0))
+    app._tl_release(SimpleNamespace(x=app._x(5.),y=24,state=0))
+    check("时间尺拖选区间对齐到视频帧",app.range_bounds()==(1.,5.)
+          and not app.range_export_check.instate(("disabled",)))
+    app.copy_range_cues()
+    check("区间复制保留首句前留白与段落长度",
+          app._copied_span==4. and [item[0] for item in app._copied_cues]==[.4,2.])
+    app.set_work_range(8.,14.)
+    with patch("timeline.messagebox.askyesno",return_value=True) as confirm:
+        app.fit_paste_range()
+    pasted = [s for s in app.segs if 8.<=s["t0"]<14.]
+    check("整段拉伸显示预览并等比调整字幕和逐字拍点",confirm.called
+          and [s["t0"] for s in pasted]==[8.6,11.] and all(s["dur"]==1.5 for s in pasted)
+          and pasted[0]["params"]["beats"]==[.6] and app.segs[0]["params"]["beats"]==[.4])
+    pasted_rows = [s["_line"] for s in pasted]
+    app.apply_cue_style(fields={"size":"55"},lines=[pasted_rows[0]])
+    def prepared(segment):
+        return G.prepare_segment(segment,app.style.get(),app.params())
+    check("拉伸后的副本可独立修改",prepared(app.segs[2])["params"]["size"]==55
+          and prepared(app.segs[0])["params"]["size"]!=55)
+    last = app.segs[-2:]
+    app.select_cue(last[0]["_line"])
+    app.paste_chorus_timing()
+    check("套用相对时间先核对目标句数",[s["t0"] for s in app.segs[-2:]]==[14.4,17.4])
+    app.select_cue(last[1]["_line"],4)
+    app.paste_chorus_timing()
+    check("只套用相对时间保留歌词、起点和样式",
+          [(s["t0"],s["text"],s["style"]) for s in app.segs[-2:]]==[(14.4,"雨","D"),(16.,"星","D")])
+    app.paste_chorus_styles()
+    check("整段样式按句对应并保留目标文本和时间",
+          [prepared(s)["params"]["motion"] for s in app.segs[-2:]]==["大字","打字"]
+          and [s["text"] for s in app.segs[-2:]]==["雨","星"] and app.segs[-1]["t0"]==16.)
+    app.set_work_range(1.52,1.96)
+    app.loop_line.set(True)
+    app.loop_region.set(True)
+    app.change_region_loop()
+    check("区间循环与单句循环使用各自入口",not app.loop_line.get() and app.loop_bounds()==app.range_bounds())
+
+    app.video.set(G.test_video())
+    app.info = G.probe_video(app.video.get())
+    app.muted = True
+    try:
+        app.preview_play()
+        first = app._pv_proc
+        until = time.monotonic()+4
+        while first is not None and app._pv_proc is first and time.monotonic()<until:
+            app.update()
+            time.sleep(.025)
+        check("实际播放在区间出点回到入点",first is not None and app._pv_proc not in (first,None)
+              and app._pv_t0==1.52 and app._loop_range==(1.52,1.96))
+    finally:
+        app.preview_stop()
+        app.loop_region.set(False)
+
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        path = Path(folder)/"music.json"
+        app.out_dir.set(folder)
+        app.name.set("region")
+        app.fmt_png.set(True)
+        app.fmt_prores.set(True)
+        app.fmt_preview.set(False)
+        app.fmt_webm.set(False)
+        app.fmt_burned.set(False)
+        with patch.object(G.filedialog,"asksaveasfilename",return_value=str(path)):
+            app.save_project(True)
+        app.delete_marker(2.)
+        app.set_work_range(None,None)
+        with patch.object(G.filedialog,"askopenfilename",return_value=str(path)), \
+             patch.object(G.messagebox,"askyesnocancel",return_value=False):
+            app.open_project()
+        check("保存重开还原段落标记与区间",app.range_bounds()==(1.52,1.96)
+              and [m["label"] for m in app.song_markers]==["前奏","副歌"])
+        try:
+            validate_music({"range":[3.,1.]})
+        except ValueError:
+            ok("工程拒绝倒序区间")
+        else:
+            fail("工程拒绝倒序区间")
+        app.export_region.set(True)
+        args = []
+        render = G.render_job
+        def record(opts, **callbacks):
+            args.append(opts)
+            return render(opts,**callbacks)
+        with patch.object(G,"render_job",side_effect=record):
+            app.start()
+            app._worker.join(timeout=20)
+        frames = Path(folder)/"region_f38-49_png"
+        mov = Path(folder)/"region_f38-49_layer_4444.mov"
+        check("从同一区间导出，尾帧边界和透明层文件正确",
+              [(o["start"],o["end"],len(o["segs"])) for o in args]==[(1.52,1.96,1)]
+              and len(list(frames.glob("sub_*.png")))==11 and mov.stat().st_size>1000)
+        ref = prepared(app.segs[0])
+        expected = render_one(ref["text"],ref["style"],ref["params"],app.info["w"],app.info["h"],
+                              t=1.52,t0=1.4,dur=1.)
+        with Image.open(frames/"sub_0001.png") as image:
+            check("区间首帧保留动画相位与透明背景",
+                  image.tobytes()==expected.tobytes() and image.getpixel((0,0))[3]==0 and ink_of(image)>0)
+        subprocess.run([sys.executable,os.path.join(G.SKILL,"scripts","check.py"),"--dir",str(frames),
+                        "--margin","16"],check=True,capture_output=True)
+        ok("区间透明层通过边距和空帧检查")
+
+        # 不同时间使用不同底色与音频，检查正入点的混合预览时间轴。
+        ffmpeg = G.find_tool("ffmpeg")
+        rate = "24000/1001"
+        fps = 24000/1001
+        source = str(Path(folder)/"audio-range.mp4")
+        tone = r"aevalsrc=sin(2*PI*if(lt(t\,1.2)\,440\,880)*t):s=16000:d=3"
+        subprocess.run([ffmpeg,"-v","error","-f","lavfi","-i",f"color=s=160x90:r={rate}:d=3",
+                        "-f","lavfi","-i",tone,"-vf","drawbox=c=blue:t=fill:enable='gte(t,1.2)'",
+                        "-c:v","libx264","-c:a","aac",source],check=True,capture_output=True)
+        movie = G.render_job(dict(video=source,segs=[],w=160,h=90,fps=fps,start=30/fps,end=40/fps,
+            style=app.style.get(),params=app.params(),font=app.font_path(),name="fractional",
+            formats=["preview"],out_dir=folder))["preview"]
+        video = subprocess.check_output([ffmpeg,"-v","error","-i",movie,"-an","-f","rawvideo","-pix_fmt","rgb24","-"])
+        audio = subprocess.check_output([ffmpeg,"-v","error","-i",movie,"-vn","-ac","1","-ar","16000",
+                                         "-f","s16le","-"])
+        samples = np.frombuffer(audio,dtype="<i2").astype(float)[400:3000]
+        dominant = int(np.argmax(np.abs(np.fft.rfft(samples*np.hanning(len(samples))))))*16000/len(samples)
+        check("23.976fps 区间预览对齐音画并输出十帧",
+              len(video)==10*160*90*3 and video[2]>180 and abs(dominant-880)<20,
+              f"{len(video)//(160*90*3)} 帧，音频 {dominant:.1f} Hz")
+
+
 # ---------------------------------------------------------------- 主流程
 def main():
     print("=" * 62)
@@ -1573,7 +1728,7 @@ def main():
     print("\n[0/6] 导入与语法")
     try:
         import ast
-        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "theme.py", "style_bank.py", "style_presets.py", "gallery.py", "cue_inspector.py", "selftest.py"] + [os.path.join("scripts", x)
+        for f in ["gui.py", "editor.py", "studio.py", "timeline.py", "music_sync.py", "theme.py", "style_bank.py", "style_presets.py", "gallery.py", "cue_inspector.py", "selftest.py"] + [os.path.join("scripts", x)
                                for x in os.listdir("scripts") if x.endswith(".py")]:
             ast.parse(open(f, encoding="utf-8").read())
         ok("全部 .py 语法正确")
@@ -1618,7 +1773,8 @@ def main():
               ("风格库",lambda: verify_gallery(app)),
               ("盗作 Live",lambda: verify_live_profiles(app)),
               ("逐句剪辑",lambda: verify_cue_editing(app)),
-              ("风格复用",lambda: verify_style_reuse(app))]
+              ("风格复用",lambda: verify_style_reuse(app)),
+              ("音乐同步",lambda: verify_music_sync(app))]
     timings = []
     try:
         for name, fn in stages:

@@ -503,7 +503,7 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
     overlays = []
     if "preview" in fmts:
         overlays.append(("preview", os.path.join(out_dir, f"{name}_preview.mp4"),
-                         ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "copy"]))
+                         ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "aac" if start>0 else "copy"]))
     if "burned_mov" in fmts:
         overlays.append(("burned", os.path.join(out_dir, f"{name}_burned.mov"),
                          ["-c:v", "prores_ks", "-profile:v", "2",
@@ -514,8 +514,8 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
               f"[bg][1:v]overlay=0:0:format=auto[out]")
         # 背景从 start 秒开始取（输入 seek 会把时间戳归零，正好和字幕层对齐），
         # 输出用 -t 硬卡时长——否则 overlay 会一直透传背景，直到整条影片放完。
-        prev_in = ["-ss", f"{start:g}"] if start > 0 else []
-        dur = max(0.04, end - start)
+        prev_in = ["-ss", f"{start:.9f}"] if start > 0 else []
+        dur = total/fps
         for key, path, tail in overlays:
             errf = tempfile.TemporaryFile()
             p = subprocess.Popen(
@@ -523,7 +523,7 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
                  *prev_in, "-i", video,
                  *raw_in,
                  "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
-                 "-t", f"{dur:.4f}",
+                 "-t", f"{dur:.9f}",
                  *tail, path],
                 stdin=subprocess.PIPE, stderr=errf, creationflags=CREATE_NO_WINDOW)
             procs.append((key, p, errf, path))
@@ -1343,6 +1343,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._sync_play_btn()
         self.video.set(p)
         self.info = probe_video(p)
+        self.update_range_label()
         self.load_wave(p)
         self.start_sec=0.
         d = self.info["dur"]
@@ -1597,7 +1598,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
     def preview_toggle(self):
         if self._pv_playing:
             self.preview_stop()
-            self.select_time(self.playhead)
+            if not self.loop_region.get():
+                self.select_time(self.playhead)
             self.refresh_preview()
         elif self._pv_paused_at is not None:
             # 从暂停的地方接着播（中途改字幕/改样式都算数，时间轴没动就行）
@@ -1606,6 +1608,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.preview_play()
 
     def loop_bounds(self):
+        if self.loop_region.get():
+            return self.range_bounds()
         if not self.loop_line.get() or not 0<=self.cur_idx<len(self.segs):
             return None
         seg=self.segs[self.cur_idx]
@@ -1618,6 +1622,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         return (lo,hi) if hi-lo>=.12 else None
 
     def change_loop(self):
+        if self.loop_line.get():
+            self.loop_region.set(False)
         if self._pv_playing:
             self._loop_range=self.loop_bounds()
         self.status.set("循环本句" if self.loop_line.get() else "连续播放")
@@ -1633,7 +1639,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         # 首次播放先重新解析，循环重播复用编辑器更新后的句子。
         if not repeat:
             self._reparse()
-        if not self.segs:
+        if not self.segs and not (self.loop_region.get() and self.range_bounds()):
             messagebox.showwarning("没歌词", "歌词里没有能用的句子")
             return
         self.cur_idx = max(0, min(len(self.segs) - 1, self.cur_idx))
@@ -1650,9 +1656,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.beat_end()
 
         self._loop_range=self.loop_bounds()
-        if self.loop_line.get():
+        if self.loop_line.get() or self.loop_region.get():
             if not self._loop_range:
-                self.status.set("本句在片外或不足 0.12 秒，无法循环")
+                self.status.set("请先设置有效区间" if self.loop_region.get() else "本句在片外或不足 0.12 秒，无法循环")
                 return
             lo,hi=self._loop_range
             if repeat or from_t is None or not lo<=from_t<hi-.05:
@@ -1711,7 +1717,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._pv_bytes = W * H * 3
 
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
-               "-ss", f"{from_t:.3f}", "-i", v,
+               "-ss", f"{from_t:.9f}", "-i", v,
                "-vf", f"fps={fps:g},scale={W}:{H}:flags=fast_bilinear",
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         self._pv_proc = subprocess.Popen(
@@ -2051,7 +2057,12 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             messagebox.showwarning("还没选视频", "先选一个视频文件")
             return
         self._reparse()
-        if not self.segs:
+        use_region = self.export_region.get()
+        interval = self.range_bounds() if use_region else None
+        if use_region and not interval:
+            messagebox.showwarning("区间无效", "请在时间尺上拖出有效的入点和出点")
+            return
+        if not self.segs and not interval:
             messagebox.showwarning("没歌词", "歌词里没有能用的句子")
             return
         if self.offset_error or self.param_errors:
@@ -2061,16 +2072,23 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             messagebox.showwarning("缺少字体文件", "请补回工程指定的字体，或手动选择整句字体。")
             return
         params = self.params()
+        if interval:
+            start,end = interval
+            selected = [s for s in self.segs if s["t0"]<end and s["t0"]+s["dur"]>start]
+        else:
+            start = 0.
+            end = self.info["dur"] or (self.segs[-1]["t0"]+self.segs[-1]["dur"]+.5)
+            selected = self.segs
         issues = []
-        for i,seg in enumerate(self.segs,1):
+        for seg in selected:
             line = prepare_segment(seg,self.style.get(),params,kana=self.kana.get())
             if line.get("missing"):
-                issues.append(f"第 {i} 句 · {line['missing']}")
+                issues.append(f"第 {seg.get('_line','?')} 行 · {line['missing']}")
         if issues:
             msg = "\n".join(issues[:8]) + f"\n共 {len(issues)} 句仍有缺字，可能出现空白或方框。\n保留当前字体继续导出？"
             if not messagebox.askyesno("请检查缺字",msg,default="no"):
                 return
-        before = [s for s in self.segs if s["t0"] + s["dur"] <= 0]
+        before = [s for s in selected if s["t0"] + s["dur"] <= 0]
         if before and not messagebox.askyesno("整体偏移",f"{len(before)} 句完全在片头之前，继续出片？"):
             return
         out = self.out_dir.get().strip()
@@ -2086,7 +2104,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             name = name[:60]
             self.name.set(name)
             self.log(f"[提示] 文件名太长，已截断为前 60 个字：{name}")
-        end = self.info["dur"] or (self.segs[-1]["t0"] + self.segs[-1]["dur"] + 0.5)
+        if interval:
+            fps = self.info["fps"]
+            name = f"{name[:32]}_f{round(start*fps)}-{round(end*fps)}"
 
         formats = []
         if self.fmt_prores.get():
@@ -2107,7 +2127,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         # 只对「整句在片外」报警：「句子起点在片内、时长延伸到片尾之外」
         # 是正常现象，观众看到的就是字幕在视频结束时消失，不用打扰用户。
         vdur = self.info["dur"]
-        over, cut = check_overrun(self.segs, vdur)
+        over, cut = check_overrun(selected, vdur)
         if over:
             msg = [f"{len(over)} 句的开始时间在视频结束之后，"
                    f"不会出现在成片里（视频只有 {fmt_mmss(vdur)}）："]
@@ -2132,9 +2152,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             return
 
         opts = {
-            "video": v, "segs": self.segs,
+            "video": v, "segs": selected,
             "w": self.info["w"], "h": self.info["h"], "fps": self.info["fps"],
-            "start": 0.0, "end": end,
+            "start": start, "end": end,
             "style": self.style.get(), "params": self.params(),
             "out_dir": out, "name": name,
             "font": self.font_path(), "kana": bool(self.kana.get()), "crf": 18,
@@ -2146,9 +2166,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.btn_go.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.pbar.configure(value=0)
-        n = int(round((end - 0) * self.info["fps"]))
+        n = int(round((end - start) * self.info["fps"]))
         self.log(f"开始：{self.info['w']}×{self.info['h']} {self.info['fps']:g}fps "
-                 f"共 {n} 帧（{end:.1f}s），{len(self.segs)} 句")
+                 f"共 {n} 帧（{fmt_mmss(start)} – {fmt_mmss(end)}），{len(selected)} 句")
 
         def work():
             try:
