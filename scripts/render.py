@@ -1167,8 +1167,9 @@ def draw_segment(canvas, t, seg, ctx):
     entering = min(float(P.get("enter_dur",0) or 0),seg["dur"]*.92)
     dust = custom and P.get("motion")=="光尘" and 0<=t-seg["t0"]<entering
     grain = custom and P.get("grain")
+    rotation = float(P.get("rotation",0) or 0)
     fading = ex > 0 and 0 <= tail < ex and not (custom and P.get("out_motion") in ("切出","退格"))
-    if fading or edge or dust or grain:
+    if fading or edge or dust or grain or rotation:
         k = max(0.0, min(1.0, tail / ex)) if fading else 1.
         if k <= 0.0:
             return
@@ -1186,6 +1187,14 @@ def draw_segment(canvas, t, seg, ctx):
             _edge_layer(tmp,P)
         if k < 1.0:
             tmp.putalpha(tmp.getchannel("A").point(lambda v: int(v * k)))
+        if rotation:
+            box = tmp.getchannel("A").getbbox()
+            if box:
+                left,top,right,bottom = box
+                layer = tmp.crop(box).rotate(-rotation,Image.Resampling.BICUBIC,expand=True)
+                layer.thumbnail((max(1,ctx.w-2*ctx.margin),max(1,ctx.h-2*ctx.margin)),Image.LANCZOS)
+                ctx.paste(canvas,layer,(left+right)/2,(top+bottom)/2)
+            return
         canvas.alpha_composite(tmp)
         return
     # Once the entrance animation has finished, A/B/C produce the same layer
