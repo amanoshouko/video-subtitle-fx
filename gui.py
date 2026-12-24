@@ -175,16 +175,44 @@ def probe_video(path):
     return info
 
 
-def grab_frame(video, t, out_png):
-    """抽一帧做预览底图（快 seek）。"""
+def grab_frame(video, t, cancel=None):
+    """后台快 seek 到预览底图；PNG 直接由管道读入，不在磁盘留临时文件。"""
+    from io import BytesIO
     ffmpeg = find_tool("ffmpeg")
-    if not ffmpeg:
-        return False
-    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                    "-ss", f"{max(0.0, t):.3f}", "-i", video, "-frames:v", "1",
-                    "-vf", "scale=1280:-2", out_png],
-                   capture_output=True, creationflags=CREATE_NO_WINDOW)
-    return os.path.exists(out_png)
+    if not ffmpeg or (cancel and cancel.is_set()):
+        return None
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-ss", f"{max(0.0, t):.3f}", "-i", video, "-frames:v", "1",
+             "-vf", "scale=1280:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW)
+        deadline = time.monotonic() + 12.
+        while not (cancel and cancel.is_set()) and time.monotonic() < deadline:
+            try:
+                raw, _ = proc.communicate(timeout=.1)
+            except subprocess.TimeoutExpired:
+                continue
+            if proc.returncode or not raw or (cancel and cancel.is_set()):
+                return None
+            with Image.open(BytesIO(raw)) as img:
+                return img.copy()
+    except (OSError, ValueError):
+        return None
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=1.)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+    return None
 
 
 # --------------------------------------------------------------- 歌词解析
@@ -444,7 +472,8 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
     ctx = R.Ctx(w, h, fps, R.resolve_font(opts.get("font")))
     rand_seed = 7
 
-    enc = pick_h264(ffmpeg)
+    # 不选 H.264 预览时不探测显卡编码器（透明层不依赖它）。
+    enc = pick_h264(ffmpeg) if "preview" in fmts else "libx264"
     crf = str(opts.get("crf", 18))
     if enc == "libx264":
         vargs = ["libx264", "-crf", crf]
@@ -460,102 +489,124 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
     elif enc == "h264_nvenc" and "preview" in fmts:
         log("[提示] 预览编码走 GPU（NVENC）")
 
+    # 同盘暂存所有格式：渲染、编码或取消失败时，一个旧产物也不动。
+    # 只在所有编码器正常退出后发布，PNG 的旧编号帧也在同一次发布中替换。
+    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|]', name):
+        raise ValueError("文件名无效")
+    if cancelled():
+        log("已取消")
+        return None
+    stage = tempfile.mkdtemp(prefix=".subfx-", dir=out_dir)
+    staged = {}
     outs = {}
-    procs = []          # (key, Popen, errfile, path)
+    procs = []          # (key, Popen, errfile, staged path)
     png_dir = None
+    stop_watch = threading.Event()
+    cancel_seen = threading.Event()
+    watcher = None
+    preserve_stage = False
+
+    def check_cancel():
+        if cancel_seen.is_set() or cancelled():
+            raise _Cancelled()
+
+    def kill_encoders():
+        for _k, p, _f, _path in tuple(procs):
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except OSError:
+                pass
+
+    def watch_cancel():
+        # stdin.write()/close() 可能被卡住的编码器阻塞；独立监视取消，
+        # 终止编码器使写入退出。这里不调用 Tk。
+        while not stop_watch.wait(.1):
+            if cancelled():
+                cancel_seen.set()
+                kill_encoders()
+                return
 
     raw_in = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
               "-r", f"{fps:g}", "-i", "-"]
 
-    def spawn(key, tail, path):
-        errf = tempfile.TemporaryFile()
+    def target(key, suffix):
+        filename = f"{name}{suffix}"
+        path = os.path.join(stage, filename)
+        staged[key] = path
+        outs[key] = os.path.join(out_dir, filename)
+        return path
+
+    def spawn(key, cmd, path):
+        check_cancel()
+        errf = tempfile.TemporaryFile(dir=stage)
         try:
             p = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                                  *raw_in, *tail],
+                                  *cmd, path],
                                  stdin=subprocess.PIPE, stderr=errf,
                                  creationflags=CREATE_NO_WINDOW)
-        except Exception:
-            # 起来失败就把之前已经启动的那几个收掉，否则它们会一直挂着
+        except BaseException:
             errf.close()
-            for _k, pp, ee, _pa in procs:
-                try:
-                    pp.kill()
-                except Exception:
-                    pass
-                try:
-                    ee.close()
-                except Exception:
-                    pass
             raise
         procs.append((key, p, errf, path))
-        outs[key] = path
 
-    if "prores" in fmts:
-        layer = os.path.join(out_dir, f"{name}_layer_4444.mov")
-        spawn("prores", ["-c:v", "prores_ks", "-profile:v", "4444",
-                         "-pix_fmt", "yuva444p10le", "-vendor", "apl0", layer], layer)
-
-    if "webm" in fmts:
-        webm = os.path.join(out_dir, f"{name}_layer_vp9.webm")
-        spawn("webm", ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
-                       "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30",
-                       "-row-mt", "1", webm], webm)
-
-    # 烧好字幕的成片：mp4(H.264) 日常看，mov(ProRes 422) 交给剪辑软件
-    overlays = []
-    if "preview" in fmts:
-        overlays.append(("preview", os.path.join(out_dir, f"{name}_preview.mp4"),
-                         ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "aac" if start>0 else "copy"]))
-    if "burned_mov" in fmts:
-        overlays.append(("burned", os.path.join(out_dir, f"{name}_burned.mov"),
-                         ["-c:v", "prores_ks", "-profile:v", "2",
-                          "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-ar", "48000"]))
-    if overlays:
-        fc = (f"[0:v]fps={fps:g},scale={w}:{h}:force_original_aspect_ratio=decrease,"
-              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[bg];"
-              f"[bg][1:v]overlay=0:0:format=auto[out]")
-        # 背景从 start 秒开始取（输入 seek 会把时间戳归零，正好和字幕层对齐），
-        # 输出用 -t 硬卡时长——否则 overlay 会一直透传背景，直到整条影片放完。
-        prev_in = ["-ss", f"{start:.9f}"] if start > 0 else []
-        dur = total/fps
-        for key, path, tail in overlays:
-            errf = tempfile.TemporaryFile()
-            p = subprocess.Popen(
-                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                 *prev_in, "-i", video,
-                 *raw_in,
-                 "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
-                 "-t", f"{dur:.9f}",
-                 *tail, path],
-                stdin=subprocess.PIPE, stderr=errf, creationflags=CREATE_NO_WINDOW)
-            procs.append((key, p, errf, path))
-            outs[key] = path
-
-    if "png" in fmts:
-        png_dir = os.path.join(out_dir, f"{name}_png")
-        os.makedirs(png_dir, exist_ok=True)
-        outs["png"] = png_dir
-
-    if not procs and png_dir is None:
-        raise RuntimeError("一个输出格式都没选")
-
-    import random as _random
-    _random.seed(rand_seed)
-
-    # 复用同一张画布，每帧清空后重画。
-    # 注意不能用 Image.frombuffer 共享 numpy 内存：Pillow 12 那里返回的是拷贝，
-    # 画上去的东西不会出现在原缓冲里，成片会变成全透明（踩过，成片没字幕）。
-    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    data = bytes(w * h * 4)
-    is_blank = True
-    done = 0
-    # 按起始时间排序后用一个滑动指针扫描，避免每帧都遍历全部句子
-    slots = sorted(segs, key=lambda s: s["t0"])
-    ptr = 0
     try:
+        if "prores" in fmts:
+            layer = target("prores", "_layer_4444.mov")
+            spawn("prores", [*raw_in, "-c:v", "prores_ks", "-profile:v", "4444",
+                             "-pix_fmt", "yuva444p10le", "-vendor", "apl0"], layer)
+
+        if "webm" in fmts:
+            webm = target("webm", "_layer_vp9.webm")
+            spawn("webm", [*raw_in, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                           "-auto-alt-ref", "0", "-b:v", "0", "-crf", "30",
+                           "-row-mt", "1"], webm)
+
+        # 烧好字幕的成片：mp4(H.264) 日常看，mov(ProRes 422) 交给剪辑软件
+        overlays = []
+        if "preview" in fmts:
+            overlays.append(("preview", target("preview", "_preview.mp4"),
+                             ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "aac" if start>0 else "copy"]))
+        if "burned_mov" in fmts:
+            overlays.append(("burned", target("burned", "_burned.mov"),
+                             ["-c:v", "prores_ks", "-profile:v", "2",
+                              "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-ar", "48000"]))
+        if overlays:
+            fc = (f"[0:v]fps={fps:g},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[bg];"
+                  f"[bg][1:v]overlay=0:0:format=auto[out]")
+            # 输入 seek 的时间戳归零；输出用 -t 固定区间长度。
+            prev_in = ["-ss", f"{start:.9f}"] if start > 0 else []
+            dur = total/fps
+            for key, path, tail in overlays:
+                spawn(key, [*prev_in, "-i", video, *raw_in, "-filter_complex", fc,
+                            "-map", "[out]", "-map", "0:a?", "-t", f"{dur:.9f}", *tail], path)
+
+        if "png" in fmts:
+            png_dir = target("png", "_png")
+            os.makedirs(png_dir)
+
+        if not procs and png_dir is None:
+            raise RuntimeError("一个输出格式都没选")
+
+        if should_cancel and procs:
+            watcher = threading.Thread(target=watch_cancel, daemon=True)
+            watcher.start()
+
+        import random as _random
+        _random.seed(rand_seed)
+
+        # 复用同一张画布，每帧清空后重画。
+        # 不能用 Image.frombuffer 共享 numpy 内存：Pillow 12 返回拷贝，
+        # 否则画上去的东西不会出现在原缓冲里，成片会变成全透明。
+        canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        data = bytes(w * h * 4)
+        is_blank = True
+        # 按起始时间排序，滑动指针避免每帧遍历全部句子。
+        slots = sorted(segs, key=lambda s: s["t0"])
+        ptr = 0
         for i in range(total):
-            if cancelled():
-                raise _Cancelled()
+            check_cancel()
             t = start + i / fps
             while ptr < len(slots) and slots[ptr]["t0"] + slots[ptr]["dur"] <= t:
                 ptr += 1
@@ -567,20 +618,22 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
                 j += 1
 
             if active or not is_blank:
-                canvas.paste((0, 0, 0, 0), (0, 0, w, h))     # 清空只要 0.2ms
+                canvas.paste((0, 0, 0, 0), (0, 0, w, h))
                 for s in active:
                     R.draw_segment(canvas, t, s, ctx)
                 if procs:
                     data = canvas.tobytes()
                 is_blank = not active
 
-            # 时间偏移、间奏、尾帧也要有对应的透明 PNG，序列不能跳号。
+            # 偏移、间奏、尾帧也要有对应的透明 PNG，序列不能跳号。
             if png_dir is not None:
                 canvas.save(os.path.join(png_dir, f"sub_{i + 1:04d}.png"), compress_level=1)
-            for key, p, _f, _path in procs:
+            for _key, p, _f, _path in procs:
+                check_cancel()
                 try:
                     p.stdin.write(data)
                 except (BrokenPipeError, OSError):
+                    check_cancel()
                     raise RuntimeError(_pipe_failure(procs))
 
             done = i + 1
@@ -588,64 +641,149 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
                 prog(done, total)
 
         for _k, p, _f, _path in procs:
+            check_cancel()
             try:
                 p.stdin.close()
-            except Exception:
-                pass
+            except (BrokenPipeError, OSError):
+                check_cancel()
+                raise RuntimeError(_pipe_failure(procs))
         failed = []
         for key, p, errf, path in procs:
-            try:
-                rc = p.wait(timeout=60)     # 编码器卡死不能无限等，否则界面永远出不来
-            except subprocess.TimeoutExpired:
+            # 分段等待，使尚在封装（写 mov 尾部）时也能立即响应取消。
+            deadline = time.monotonic() + 60
+            while True:
+                check_cancel()
                 try:
-                    p.kill()
-                    p.wait(timeout=3)
-                except Exception:
-                    pass
-                failed.append(f"{key} 编码超时（60 秒没动静），已强制中止")
-                continue
-            if rc != 0:
+                    rc = p.wait(timeout=max(.01, min(.2, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        failed.append(f"{key} 编码超时（60 秒未完成封装）")
+                        rc = None
+                        break
+            check_cancel()
+            if rc is not None and rc != 0:
                 try:
                     errf.seek(0)
                     txt = errf.read().decode("utf-8", "replace").strip()
-                except Exception:
+                except (OSError, ValueError):
                     txt = ""
                 failed.append(f"{key} 编码失败：{txt[-900:] or '无输出'}")
-        for _k, _p, errf, _path in procs:
-            errf.close()
+            if rc == 0 and (not os.path.isfile(path) or not os.path.getsize(path)):
+                failed.append(f"{key} 编码没有生成有效文件")
         if failed:
             raise RuntimeError("\n".join(failed))
-    except _Cancelled:
-        for _k, p, errf, _path in procs:
-            try:
-                p.kill()
-                p.wait(timeout=3)      # 等它真死，否则文件句柄还占着删不掉
-            except Exception:
-                pass
-            try:
-                errf.close()
-            except Exception:
-                pass
-        for path in outs.values():
-            _rm_output(path)
-        log("已取消")
-        return None
-    except Exception:
-        for _k, p, errf, _path in procs:
-            try:
-                p.kill()
-            except Exception:
-                pass
-            try:
-                errf.close()
-            except Exception:
-                pass
-        # 出错时清掉写了一半的文件，不然下次出片还要跟它较劲
-        for path in outs.values():
-            _rm_output(path)
-        raise
 
-    return outs
+        stop_watch.set()
+        if watcher is not None:
+            watcher.join()
+        check_cancel()
+        try:
+            _publish_outputs(stage, staged, outs, check_cancel)
+        except _ExportRecoveryError:
+            # 尽最大努力恢复旧产物；若 Windows 拒绝恢复，不能再删除唯一备份。
+            preserve_stage = True
+            raise
+
+        return outs
+    except _Cancelled:
+        log("已取消，原有导出文件未改变")
+        return None
+    finally:
+        stop_watch.set()
+        if watcher is not None and watcher.is_alive():
+            watcher.join()
+        # 无论 Popen、画帧、写管道、封装或发布哪一步失败，都统一清理。
+        kill_encoders()
+        for _k, p, errf, _path in procs:
+            try:
+                p.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                if p.stdin is not None:
+                    p.stdin.close()
+            except (OSError, ValueError):
+                pass
+            errf.close()
+        if not preserve_stage and not _rm_output(stage):
+            log(f"[警告] 临时导出目录未能清理：{stage}")
+
+
+class _ExportRecoveryError(RuntimeError):
+    pass
+
+
+def _publish_outputs(stage, staged, outs, check_cancel):
+    """同卷重命名发布，覆盖时记录每一步以便失败后恢复旧产物。
+
+    PNG 目录若已存在，只处理工具生成的数字帧，不搬动用户的其它文件。
+    """
+    import stat
+
+    def ordinary(path, directory=False):
+        info = os.lstat(path)
+        # 不跟随符号链接或 Windows junction，以免写入其它目录。
+        return (not (getattr(info, "st_file_attributes", 0) &
+                     getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)) and
+                (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)))
+
+    backup = os.path.join(stage, ".previous")
+    os.mkdir(backup)
+    operations = []  # (src, dst)；所有移动先计划、再执行，异常时倒序撤销。
+    for key, source in staged.items():
+        target = outs[key]
+        check_cancel()
+        if key == "png":
+            if not os.path.lexists(target):
+                operations.append((source, target))
+                continue
+            if not ordinary(target, directory=True):
+                raise RuntimeError(f"PNG 输出位置不是普通目录：{target}")
+            old_dir = os.path.join(backup, os.path.basename(target))
+            os.mkdir(old_dir)
+            with os.scandir(target) as listing:
+                for entry in listing:
+                    if re.fullmatch(r"sub_[0-9]{4,}\.png", entry.name, re.IGNORECASE):
+                        if not ordinary(entry.path):
+                            raise RuntimeError(f"旧帧不是普通文件：{entry.path}")
+                        operations.append((entry.path, os.path.join(old_dir, entry.name)))
+            with os.scandir(source) as listing:
+                for entry in listing:
+                    if not ordinary(entry.path):
+                        raise RuntimeError(f"新帧不是普通文件：{entry.path}")
+                    operations.append((entry.path, os.path.join(target, entry.name)))
+        else:
+            if not ordinary(source):
+                raise RuntimeError(f"未生成普通输出文件：{source}")
+            if os.path.lexists(target):
+                if not ordinary(target):
+                    raise RuntimeError(f"输出位置不是普通文件：{target}")
+                operations.append((target, os.path.join(backup, os.path.basename(target))))
+            operations.append((source, target))
+
+    moved = []
+    try:
+        for src, dst in operations:
+            check_cancel()
+            if os.path.lexists(dst):
+                raise RuntimeError(f"发布时目标又出现了：{dst}")
+            os.replace(src, dst)
+            moved.append((src, dst))
+    except BaseException as failure:
+        rollback_errors = []
+        for src, dst in reversed(moved):
+            try:
+                if os.path.lexists(src):
+                    raise RuntimeError(f"恢复位置又出现了：{src}")
+                os.replace(dst, src)
+            except (OSError, RuntimeError) as exc:
+                rollback_errors.append(str(exc))
+        if rollback_errors:
+            raise _ExportRecoveryError(
+                f"发布失败，有旧产物需要手动恢复，已保留临时目录：{stage}\n"
+                + "\n".join(rollback_errors)) from failure
+        raise
 
 
 def _rm_output(path, tries=4):
@@ -889,6 +1027,15 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._bg_cache = OrderedDict()
         self._bg_cache_bytes = 0
         self._bg_cache_limit = 192 * 1024 * 1024
+        self._bg_request = None
+        self._bg_inflight = None
+        self._bg_worker = None
+        self._bg_failed = None
+        self._still_ctx = None
+        self._still_ctx_key = None
+        self._still_source = None
+        self._still_state = None
+        self._still_prepared = {}
         self._photo = None
         self._prev_job = None
         self._running = False
@@ -1361,8 +1508,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.name.set(re.sub(r'[\\/:*?"<>|]', "_", base)[:40])
         if not self.out_dir.get():
             self.out_dir.set(os.path.join(os.path.dirname(p), "subs_out"))
-        self._bg_cache.clear()
-        self._bg_cache_bytes = 0
+        self._invalidate_still()
         self._tl_redraw()
         self.status.set("视频已载入")
         self.refresh_preview()
@@ -1718,6 +1864,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                     note += f"，{len(cut)} 句会显示到片尾之外（结尾那一小段会被切，正常）"
                 self.log(note)
 
+        self._cancel_bg()
         W, H = self.preview_size()
         self._pv_size = (W, H)
         self._pv_ctx = R.Ctx(W, H, self.info["fps"], R.resolve_font(self.font_path()))
@@ -1903,11 +2050,29 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         w,h=self.info["w"],self.info["h"]
         fps=max(1.,self.info["fps"])
         t=self._pv_paused_at
+        font = self.font_path()
+        if not font:
+            self._cancel_bg()
+            self.status.set("缺少字体文件 · "+self.font_label.get()+"    请补回或手动选择字体")
+            self.display_frame(None,Image.new("RGBA",(w,h)))
+            return
+        key = (w,h,fps,R.resolve_font(font))
+        state = (self.style.get(),self.params(),self.kana.get())
+        if self._still_ctx_key != key:
+            self._still_ctx = R.Ctx(*key)
+            self._still_ctx_key = key
+            self._still_source = None
+        if self._still_source is not self.segs or self._still_state != state:
+            # 临时 resolved 段落保持稳定引用；参数、字体或歌词变化时绝不复用旧字幕。
+            self._still_source,self._still_state = self.segs,state
+            self._still_prepared.clear()
+            self._still_ctx._static_layers.clear()
+            self._still_ctx._static_layer_bytes = 0
         if self.segs:
             self.cur_idx=max(0,min(len(self.segs)-1,self.cur_idx))
             seg=self.segs[self.cur_idx]
             if t is None:
-                current=prepare_segment(seg,self.style.get(),self.params())
+                current=self._still_segment(self.cur_idx)
                 p=current["params"]
                 enter=p["enter_dur"] if current["style"] in ("D","M") else 1.25
                 if current["style"]=="M" and p.get("motion")=="打字":
@@ -1922,24 +2087,20 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             if style=="D" and self.collection.get()=="月光 Live":
                 desc="月光 Live"
             self.status.set(f"第 {self.cur_idx+1} / {len(self.segs)} 句    ·    {desc}    ·    {seg['dur']:.2f} 秒")
-        if not self.font_path():
-            self.status.set("缺少字体文件 · "+self.font_label.get()+"    请补回或手动选择字体")
-            self.display_frame(None,Image.new("RGBA",(w,h)))
-            return
         t=max(0,t or 0)
         self._tl_update(t)
         if self.preview.winfo_width()<3:
             return
         try:
-            ctx=R.Ctx(w,h,fps,R.resolve_font(self.font_path()))
+            ctx=self._still_ctx
             canvas=Image.new("RGBA",(w,h))
             selected = foreground = None
             end = bisect.bisect_right(self._seg_starts, t)
             begin = bisect.bisect_right(self._seg_ends,t,hi=end)
-            current_params = self.params()
-            for s in self.segs[begin:end]:
+            for index in range(begin,end):
+                s = self.segs[index]
                 if s["t0"]<=t<s["t0"]+s["dur"]:
-                    resolved=prepare_segment(s,self.style.get(),current_params,kana=self.kana.get())
+                    resolved=self._still_segment(index)
                     if resolved.get("missing"):
                         self.status.set(f"当前字体缺字 · {resolved['missing']}    请检查原文或整句字体")
                     elif resolved.get("readings"):
@@ -1953,42 +2114,105 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                         R.draw_segment(foreground,t,resolved,ctx)
                     else:
                         R.draw_segment(canvas,t,resolved,ctx)
-            self.display_frame(None if self.checker else self._bg(t),canvas,selected,foreground)
+            if self.checker:
+                self._cancel_bg()
+                bg = None
+            else:
+                bg = self._bg(t)
+            self.display_frame(bg,canvas,selected,foreground)
         except Exception:
             self.status.set("预览出错，请在视图菜单查看日志")
             self.log("[预览出错]\n"+traceback.format_exc(limit=4))
 
+    def _still_segment(self, index):
+        seg = self._still_prepared.get(index)
+        if seg is None:
+            style,params,kana = self._still_state
+            seg = prepare_segment(self.segs[index],style,params,kana=kana)
+            self._still_prepared[index] = seg
+        return seg
+
+    def _cancel_bg(self):
+        self._bg_request = None
+        if self._bg_inflight is not None:
+            self._bg_inflight[1].set()
+
+    def _invalidate_still(self):
+        self._cancel_bg()
+        self._bg_cache.clear()
+        self._bg_cache_bytes = 0
+        self._bg_failed = None
+        self._still_ctx = self._still_ctx_key = self._still_source = self._still_state = None
+        self._still_prepared.clear()
+
     def _bg(self, t):
+        """静帧缓存未命中时排队；同一时刻仅一个解码器，只保留最新定位请求。"""
         v = self.video.get()
         if not v or not os.path.exists(v):
+            self._cancel_bg()
             return None
         key = (v,round(t * self.info["fps"], 3))
         if key in self._bg_cache:
+            self._cancel_bg()
             self._bg_cache.move_to_end(key)
             return self._bg_cache[key]
-        tmp = os.path.join(tempfile.gettempdir(), f"subs_bg_{abs(hash(key)) % 10 ** 8}.png")
-        ok = grab_frame(v, t, tmp)
-        img = None
-        if ok and os.path.exists(tmp):
+        if key == self._bg_failed:
+            self._cancel_bg()
+            return None
+        self._bg_failed = None
+        self._bg_request = (key,t)
+        if self._bg_inflight is not None:
+            if self._bg_inflight[0] != key:
+                self._bg_inflight[1].set()
+        else:
+            self._start_bg()
+        return None
+
+    def _start_bg(self):
+        if self._bg_request is None or self._bg_inflight is not None:
+            return
+        key,t = self._bg_request
+        token = threading.Event()
+        self._bg_inflight = (key,token)
+        q = self._q
+        def work():
+            img = None
             try:
-                img = Image.open(tmp).copy()
+                img = grab_frame(key[0],t,token)
             except Exception:
-                img = None          # 抽帧文件损坏时不能让异常冒到刷新流程里去
-        if ok:
-            try:
-                os.remove(tmp)
-            except OSError:
                 pass
-        if img is not None:
-            size = img.width * img.height * len(img.getbands())
-            # 大图按实际像素内存计费，优先淘汰最久未使用的底图。
-            while self._bg_cache and self._bg_cache_bytes + size > self._bg_cache_limit:
-                _, old = self._bg_cache.popitem(last=False)
-                self._bg_cache_bytes -= old.width * old.height * len(old.getbands())
-            if size <= self._bg_cache_limit:
-                self._bg_cache[key] = img
-                self._bg_cache_bytes += size
-        return img
+            # 后台只传结果，不能调用 Tk，也不能把旧片的图贴进新预览。
+            q.put(("bg_frame",key,token,img))
+        self._bg_worker = threading.Thread(target=work,daemon=False)
+        self._bg_worker.start()
+
+    def _accept_bg(self,key,token,img):
+        if self._bg_inflight != (key,token):
+            return
+        self._bg_inflight = None
+        if not token.is_set() and self._bg_request and self._bg_request[0] == key:
+            self._bg_request = None
+            if img is not None:
+                size = img.width * img.height * len(img.getbands())
+                while self._bg_cache and self._bg_cache_bytes + size > self._bg_cache_limit:
+                    _,old = self._bg_cache.popitem(last=False)
+                    self._bg_cache_bytes -= old.width * old.height * len(old.getbands())
+                if size <= self._bg_cache_limit:
+                    self._bg_cache[key] = img
+                    self._bg_cache_bytes += size
+            else:
+                self._bg_failed = key
+            if not self._pv_playing and not self.checker and not self._drag:
+                self.refresh_preview()
+        self._start_bg()
+
+    def destroy(self):
+        # 测试和正常关窗都走这里，让临时解码器退出，不留下子进程。
+        self._cancel_bg()
+        worker = self._bg_worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.)
+        super().destroy()
 
     # ---------------- 出片
     def export_bounds(self,region=False):
@@ -2347,7 +2571,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             while True:
                 item = self._q.get_nowait()
                 kind = item[0]
-                if kind == "wave":
+                if kind == "bg_frame":
+                    self._accept_bg(*item[1:])
+                elif kind == "wave":
                     if item[1] is self.wave_cancel:
                         self.wave=item[2]
                         self.wave_msg="无可用音轨"

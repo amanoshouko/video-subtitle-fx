@@ -1147,6 +1147,45 @@ def _edge_layer(ink,params):
     return ink
 
 
+class _EffectRegion:
+    """Collect D/M placements in frame coordinates and composite just their union.
+
+    The nominal dimensions are intentionally those of the destination frame:
+    normal and source-geometry preview contexts both compute placement from them.
+    Only D/M use this adapter; other styles may draw directly on the image.
+    """
+    def __init__(self, size):
+        self.size = size
+        self.width, self.height = size
+        self._placements = []
+        self._bounds = None
+
+    def alpha_composite(self, layer, dest=(0, 0)):
+        x, y = dest
+        box = (max(0, x), max(0, y),
+               min(self.width, x + layer.width), min(self.height, y + layer.height))
+        if box[0] >= box[2] or box[1] >= box[3]:
+            return
+        self._placements.append((layer, x, y))
+        if self._bounds is None:
+            self._bounds = box
+        else:
+            l, t, r, b = self._bounds
+            self._bounds = (min(l, box[0]), min(t, box[1]),
+                            max(r, box[2]), max(b, box[3]))
+
+    def rasterize(self, padding):
+        if self._bounds is None:
+            return None, (0, 0)
+        l, t, r, b = self._bounds
+        l, t = max(0, l-padding), max(0, t-padding)
+        r, b = min(self.width, r+padding), min(self.height, b+padding)
+        tile = Image.new("RGBA", (r-l, b-t), (0, 0, 0, 0))
+        for layer, x, y in self._placements:
+            tile.alpha_composite(layer, (x-l, y-t))
+        return tile, (l, t)
+
+
 def draw_segment(canvas, t, seg, ctx):
     """按段渲染。句尾按 exit_dur 淡出，所有风格通用。
 
@@ -1173,15 +1212,33 @@ def draw_segment(canvas, t, seg, ctx):
         k = max(0.0, min(1.0, tail / ex)) if fading else 1.
         if k <= 0.0:
             return
-        tmp = Image.new("RGBA", (canvas.width, canvas.height), (0, 0, 0, 0))
-        STYLES[seg["style"]](tmp, t, seg["t0"], seg["dur"],
-                             seg["text"], P, ctx)
+        leaving_dust = fading and custom and P.get("out_motion")=="墨散"
+        origin = (0, 0)
+        if custom:
+            region = _EffectRegion(canvas.size)
+            STYLES[seg["style"]](region, t, seg["t0"], seg["dur"],
+                                 seg["text"], P, ctx)
+            # Include the full support of each filter/particle pass. Pad for
+            # both dust passes if they overlap, so their order is unchanged.
+            pad = 36 if edge else 0
+            if dust or leaving_dust:
+                pad += (int(bool(dust)) + int(bool(leaving_dust))) * (
+                    math.ceil(4*abs(P.get("size", 96))) + 4)
+            tmp, origin = region.rasterize(pad)
+            if tmp is None:
+                return
+        else:
+            tmp = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+            STYLES[seg["style"]](tmp, t, seg["t0"], seg["dur"],
+                                 seg["text"], P, ctx)
         if grain:
-            composition.grain_layer(tmp,seg["text"])
+            composition.grain_layer(tmp,seg["text"],origin=origin)
         if dust:
-            composition.dust(tmp,seg["text"],(t-seg["t0"])/entering,P.get("size",96),ctx.margin)
-        if fading and custom and P.get("out_motion")=="墨散":
-            composition.dust(tmp,seg["text"],k,P.get("size",96),ctx.margin,leaving=True)
+            composition.dust(tmp,seg["text"],(t-seg["t0"])/entering,P.get("size",96),ctx.margin,
+                             origin=origin,frame_size=canvas.size)
+        if leaving_dust:
+            composition.dust(tmp,seg["text"],k,P.get("size",96),ctx.margin,leaving=True,
+                             origin=origin,frame_size=canvas.size)
             k=1.
         if edge:
             _edge_layer(tmp,P)
@@ -1193,9 +1250,9 @@ def draw_segment(canvas, t, seg, ctx):
                 left,top,right,bottom = box
                 layer = tmp.crop(box).rotate(-rotation,Image.Resampling.BICUBIC,expand=True)
                 layer.thumbnail((max(1,ctx.w-2*ctx.margin),max(1,ctx.h-2*ctx.margin)),Image.LANCZOS)
-                ctx.paste(canvas,layer,(left+right)/2,(top+bottom)/2)
+                ctx.paste(canvas,layer,origin[0]+(left+right)/2,origin[1]+(top+bottom)/2)
             return
-        canvas.alpha_composite(tmp)
+        canvas.alpha_composite(tmp,origin)
         return
     # Once the entrance animation has finished, A/B/C produce the same layer
     # for every remaining frame.  Keep that completed layer for the duration
@@ -1217,7 +1274,10 @@ def draw_segment(canvas, t, seg, ctx):
                      + float(P.get("hold", .72) or 0)
                      + float(P.get("crisp", .38) or 0))
     if static_at is not None and t - seg["t0"] >= static_at:
-        key = id(seg)
+        # The context may now live across preview refreshes. Mutable or
+        # recycled segment dicts must never retrieve an older rendered layer.
+        key = (seg["style"], seg["text"], seg["t0"], seg["dur"], canvas.size,
+               json.dumps(P, sort_keys=True, ensure_ascii=False))
         layer = ctx._static_layers.get(key)
         if layer is None:
             layer = Image.new("RGBA", (canvas.width, canvas.height), (0, 0, 0, 0))

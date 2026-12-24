@@ -101,14 +101,14 @@ def grain(shape,seed):
     return rng.integers(184,256,size=shape,dtype=np.uint8)
 
 
-def grain_layer(layer,text):
+def grain_layer(layer,text,origin=(0,0)):
     box = layer.getbbox()
     if box:
         x,y,r,b = box
         alpha = np.asarray(layer.getchannel("A").crop(box),np.uint16)
         # 固定在画布坐标上，逐笔显露时已写的部分不跳动。
         noise = grain((257,257),zlib.crc32(text.encode()))
-        field = noise[np.arange(y,b)[:,None]%257,np.arange(x,r)%257]
+        field = noise[(np.arange(y,b)[:,None]+origin[1])%257,(np.arange(x,r)+origin[0])%257]
         tile = layer.crop(box)
         tile.putalpha(Image.fromarray((alpha*field//255).astype(np.uint8)))
         layer.paste(tile,(x,y))
@@ -119,7 +119,7 @@ def _particles(seed,count):
     return np.random.default_rng(seed).random((6,count))
 
 
-def dust(layer, text, p, size, margin, leaving=False):
+def dust(layer, text, p, size, margin, leaving=False, origin=(0,0), frame_size=None):
     """沿相同轨迹聚拢或消散，p 为实体字的完成度。仅处理本句。"""
     bounds = layer.getbbox()
     if not bounds or p>=1:
@@ -158,13 +158,17 @@ def dust(layer, text, p, size, margin, leaving=False):
     layer.paste(ink,(x0,y0))
     pen = ImageDraw.Draw(layer)
     strength = math.sin(math.pi*p)**1.3
+    ox,oy = origin
+    width,height = frame_size or layer.size
     for k in range(count):
-        cx,cy = x0+x[k]+dx[k],y0+y[k]+dy[k]
+        cx,cy = ox+x0+x[k]+dx[k],oy+y0+y[k]+dy[k]
         rad = max(.45,size*(.006+.014*radius[k]))
-        if not (margin+rad<cx<layer.width-margin-rad and margin+rad<cy<layer.height-margin-rad):
+        if not (margin+rad<cx<width-margin-rad and margin+rad<cy<height-margin-rad):
             continue
         a = int(rgba[k,3]*strength*(.45+.55*rate[k]))
-        if a<2 or layer.getpixel((int(cx),int(cy)))[3]>=a:
+        if a<2 or layer.getpixel((int(cx)-ox,int(cy)-oy))[3]>=a:
             continue
         color = tuple(int(c) for c in rgba[k,:3])+(a,)
-        pen.ellipse((cx-rad,cy-rad,cx+rad,cy+rad),fill=color)
+        # Pillow truncates ellipse coordinates. Do that in frame coordinates
+        # before subtracting the ROI offset, preserving the original raster.
+        pen.ellipse((int(cx-rad)-ox,int(cy-rad)-oy,int(cx+rad)-ox,int(cy+rad)-oy),fill=color)

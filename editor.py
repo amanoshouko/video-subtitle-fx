@@ -682,8 +682,7 @@ class EditorMixin:
             self.beat_end()
         self._pv_paused_at = None
         self._sync_play_btn()
-        self._bg_cache.clear()
-        self._bg_cache_bytes = 0
+        self._invalidate_still()
         self.stop_wave()
         self.start_sec=0.
         self.filter.set("")

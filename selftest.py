@@ -438,6 +438,99 @@ def verify_render(app):
     return res
 
 
+
+def verify_export_safety():
+    from pathlib import Path
+    from unittest.mock import Mock, patch
+
+    print("\n[回归] 导出覆盖与取消：旧文件不受失败影响")
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        root = Path(folder)
+        opts = dict(video="", segs=[], w=160, h=90, fps=5, start=0, end=.6,
+                    style="D", params={}, out_dir=folder, name="safety",
+                    formats=["png"])
+        png = root / "safety_png"
+        png.mkdir()
+        for i in (1, 2, 3, 4, 5, 10000):
+            (png / f"sub_{i:04d}.png").write_bytes(b"old frame")
+        (png / "notes.txt").write_bytes(b"keep notes")
+        (png / "sub_art.png").write_bytes(b"keep art")
+        (png / "custom").mkdir()
+        (png / "custom" / "sub_0001.png").write_bytes(b"keep nested")
+
+        def snapshot():
+            return {str(p.relative_to(root)): p.read_bytes()
+                    for p in root.rglob("*") if p.is_file()}
+
+        result = G.render_job(opts)
+        with Image.open(png / "sub_0003.png") as im:
+            transparent = im.mode == "RGBA" and im.getchannel("A").getextrema() == (0, 0)
+        check("短 PNG 覆盖删除旧帧但保留其它文件",
+              result and set(p.name for p in png.iterdir()) ==
+              {"sub_0001.png", "sub_0002.png", "sub_0003.png", "sub_art.png", "notes.txt", "custom"}
+              and (png / "notes.txt").read_bytes() == b"keep notes"
+              and (png / "sub_art.png").read_bytes() == b"keep art"
+              and (png / "custom" / "sub_0001.png").read_bytes() == b"keep nested"
+              and transparent and not list(root.glob(".subfx-*")))
+
+        old = root / "safety_layer_4444.mov"
+        old.write_bytes(b"old movie")
+        (root / "safety_layer_vp9.webm").write_bytes(b"old webm")
+        before = snapshot()
+        canceled = False
+
+        def request_cancel(done, total):
+            nonlocal canceled
+            canceled = done >= 1
+
+        result = G.render_job(dict(opts, formats=["prores", "png"], end=1.6),
+                              on_progress=request_cancel, should_cancel=lambda: canceled)
+        check("中途取消保留原视频和 PNG 字节且清理暂存",
+              result is None and snapshot() == before and not list(root.glob(".subfx-*")))
+
+        first = Mock()
+        first.poll.return_value = None
+        stderr_files = []
+
+        def start_encoder(*args, **kwargs):
+            stderr_files.append(kwargs["stderr"])
+            if len(stderr_files) == 1:
+                return first
+            raise OSError("simulated second encoder startup failure")
+
+        startup_failed = False
+        with patch.object(G.subprocess, "Popen", side_effect=start_encoder):
+            try:
+                G.render_job(dict(opts, formats=["prores", "webm", "png"]))
+            except OSError:
+                startup_failed = True
+        check("第二编码器启动失败清理第一进程、日志和暂存",
+              startup_failed and len(stderr_files) == 2 and first.kill.called
+              and first.wait.called and first.stdin.close.called
+              and all(f.closed for f in stderr_files)
+              and snapshot() == before and not list(root.glob(".subfx-*")))
+
+        moves = 0
+        replace = os.replace
+
+        def fail_third_move(src, dst):
+            nonlocal moves
+            moves += 1
+            if moves == 3:
+                raise OSError("simulated publish failure")
+            return replace(src, dst)
+
+        publish_failed = False
+        with patch.object(G.os, "replace", side_effect=fail_third_move):
+            try:
+                G.render_job(opts)
+            except OSError:
+                publish_failed = True
+        check("发布失败倒序恢复已经替换的编号帧",
+              publish_failed and moves >= 5 and snapshot() == before
+              and not list(root.glob(".subfx-*")))
+
+
 def verify_cli_preview_offset():
     ffmpeg = G.find_tool("ffmpeg")
     with tempfile.TemporaryDirectory() as folder:
@@ -453,7 +546,7 @@ def verify_cli_preview_offset():
             overlay.save(os.path.join(folder, f"sub_{index:04d}.png"))
 
         subprocess.run([
-            sys.executable, os.path.join(G.SKILL, "scripts", "build.py"),
+            sys.executable, "-B", os.path.join(G.SKILL, "scripts", "build.py"),
             "--png", folder, "--video", video, "--offset", "2", "--out", folder,
         ], check=True, capture_output=True)
         preview = os.path.join(folder, "subs_preview.mp4")
@@ -1474,7 +1567,7 @@ def verify_cue_editing(app):
             preview = render_one(ref["text"],ref["style"],ref["params"],640,360,t=3.5,t0=3.5,dur=1.5)
             check("逐句参数的透明导出匹配预览",image.tobytes()==preview.tobytes() and
                   image.getpixel((0,0))[3]==0 and ink_of(image)>100 and Path(out["prores"]).stat().st_size>1000)
-        subprocess.run([sys.executable,os.path.join(G.SKILL,"scripts","check.py"),"--dir",out["png"],
+        subprocess.run([sys.executable,"-B",os.path.join(G.SKILL,"scripts","check.py"),"--dir",out["png"],
                         "--margin","16"],check=True,capture_output=True)
         ok("逐句导出通过边距和空帧检查")
 
@@ -1693,7 +1786,7 @@ def verify_music_sync(app):
         with Image.open(frames/"sub_0001.png") as image:
             check("区间首帧保留动画相位与透明背景",
                   image.tobytes()==expected.tobytes() and image.getpixel((0,0))[3]==0 and ink_of(image)>0)
-        subprocess.run([sys.executable,os.path.join(G.SKILL,"scripts","check.py"),"--dir",str(frames),
+        subprocess.run([sys.executable,"-B",os.path.join(G.SKILL,"scripts","check.py"),"--dir",str(frames),
                         "--margin","16"],check=True,capture_output=True)
         ok("区间透明层通过边距和空帧检查")
 
@@ -2016,6 +2109,118 @@ def verify_design_flow(app):
 
 
 # ---------------------------------------------------------------- 主流程
+def verify_static_preview(app):
+    """实测异步定位、取消过期底图、静帧上下文复用；不接触用户素材。"""
+    import threading
+    from unittest.mock import patch
+    print("\n[回归] 静帧预览")
+    app.preview_stop()
+    app.checker=True
+    app._invalidate_still()
+    deadline=time.monotonic()+3
+    while app._bg_inflight is not None and time.monotonic()<deadline:
+        app.update()
+        time.sleep(.01)
+    check("旧抽帧任务可取消并回收",app._bg_inflight is None)
+    app.video.set(G.test_video())
+    app.info=G.probe_video(app.video.get())
+    app.lyric.delete("1.0","end")
+    app.lyric.insert("1.0","[00:00.10] 風の空")
+    app._reparse()
+    app._invalidate_still()
+    app.checker=False
+    app._pv_paused_at=.2
+    started,release=threading.Event(),threading.Event()
+    calls=[]
+    main_id=threading.get_ident()
+    def delayed(video,t,cancel):
+        calls.append((t,threading.get_ident(),cancel))
+        if len(calls)==1:
+            started.set()
+            release.wait(2.)
+        return Image.new("RGB",(32,18),(0,64,255) if t>.3 else (255,0,0))
+    try:
+        with patch.object(G,"grab_frame",side_effect=delayed):
+            st=time.perf_counter()
+            app.refresh_preview()
+            elapsed=time.perf_counter()-st
+            check("慢抽帧不阻塞 Tk 主线程",started.wait(1.) and elapsed<1.5,
+                  f"{elapsed*1000:.1f} ms")
+            ctx=app._still_ctx
+            app._pv_paused_at=.6
+            app.refresh_preview()
+            check("再次定位复用静帧上下文并取消旧请求",
+                  app._still_ctx is ctx and bool(calls) and calls[0][2].is_set())
+            release.set()
+            key=(app.video.get(),round(.6*app.info["fps"],3))
+            stale=(app.video.get(),round(.2*app.info["fps"],3))
+            deadline=time.monotonic()+3.
+            while key not in app._bg_cache and time.monotonic()<deadline:
+                app.update()
+                time.sleep(.01)
+            check("只接收最新定位的底图且后台不调用 Tk",
+                  key in app._bg_cache and stale not in app._bg_cache
+                  and app._bg_cache[key].getpixel((0,0))==(0,64,255)
+                  and len(calls)==2 and all(tid!=main_id for _,tid,_ in calls))
+            old_count=len(calls)
+            app.refresh_preview()
+            check("静帧缓存命中无需再次解码",len(calls)==old_count and app._still_ctx is ctx)
+        img=G.grab_frame(app.video.get(),.9,threading.Event())
+        check("自带 FFmpeg 管道抽取真实静音视频底图",img is not None and img.width==1280)
+    finally:
+        release.set()
+        app._invalidate_still()
+        app.checker=True
+
+
+def verify_effect_region():
+    """局部图层与全帧参考路径逐像素比较，防止提速改变笔迹、颗粒或透明边缘。"""
+    import render as R
+    import composition
+    print("\n[回归] 局部特效与静态缓存")
+    font=R.resolve_font()
+    for w,h in ((640,360),(3840,2160)):
+        for style,edge,motion in (("D","shadow","书写"),("M","outline","光尘")):
+            p=dict(font=font,size=96 if w==640 else 144,x=.47,y=.62,vertical=False,
+                   enter_dur=1.2,exit_dur=.5,grain=True,edge=edge,rotation=12,
+                   motion=motion,out_motion="墨散",write_on=True,opacity=.87,
+                   glow=False,weight=600,shade=(14,18,29))
+            seg=dict(style=style,text="風の空",t0=0.,dur=3.,params=p)
+            ctx=R.Ctx(w,h,25,font)
+            exact=True
+            for t in (.8,1.8,2.8):
+                old=Image.new("RGBA",(w,h))
+                tmp=Image.new("RGBA",(w,h))
+                R.STYLES[style](tmp,t,0.,3.,seg["text"],p,ctx)
+                composition.grain_layer(tmp,seg["text"])
+                if motion=="光尘" and t<1.2:
+                    composition.dust(tmp,seg["text"],t/1.2,p["size"],ctx.margin)
+                if t>2.5:
+                    composition.dust(tmp,seg["text"],(3.-t)/.5,p["size"],ctx.margin,leaving=True)
+                R._edge_layer(tmp,p)
+                box=tmp.getchannel("A").getbbox()
+                if box:
+                    l,top,r,b=box
+                    layer=tmp.crop(box).rotate(-p["rotation"],Image.Resampling.BICUBIC,expand=True)
+                    layer.thumbnail((max(1,w-2*ctx.margin),max(1,h-2*ctx.margin)),Image.LANCZOS)
+                    ctx.paste(old,layer,(l+r)/2,(top+b)/2)
+                current=Image.new("RGBA",(w,h))
+                R.draw_segment(current,t,seg,ctx)
+                exact &= old.tobytes()==current.tobytes()
+            check(f"{w}x{h} {style} 局部特效与全帧参考完全一致",exact)
+    ctx=R.Ctx(640,360,25,font)
+    seg=dict(style="A",text="春空",t0=0.,dur=4.,params=dict(font=font,size=70))
+    first=Image.new("RGBA",(640,360))
+    R.draw_segment(first,2.,seg,ctx)
+    seg["text"]="遠い光"
+    cached=Image.new("RGBA",(640,360))
+    fresh=Image.new("RGBA",(640,360))
+    R.draw_segment(cached,2.,seg,ctx)
+    R.draw_segment(fresh,2.,seg,R.Ctx(640,360,25,font))
+    check("静态字幕在同一上下文修改文字后不读旧图层",
+          cached.tobytes()==fresh.tobytes()!=first.tobytes())
+
+
 def main():
     print("=" * 62)
     print("字幕工具 · 改完必跑的验收检查")
@@ -2038,7 +2243,7 @@ def main():
     # 放进 sys.path，那样测必然失败，等于什么都没验证。
     try:
         r = subprocess.run(
-            [sys.executable, "gui.py", "--smoke"],
+            [sys.executable, "-B", "gui.py", "--smoke"],
             cwd=os.path.dirname(os.path.abspath(__file__)),
             capture_output=True, text=True, errors="replace",
             env={k: v for k, v in os.environ.items()
@@ -2061,6 +2266,7 @@ def main():
               ("歌词解析", verify_parse),
               ("越界检测", verify_overrun),
               ("出片管线", lambda: verify_render(app)),
+              ("导出安全", verify_export_safety),
               ("CLI 偏移预览", verify_cli_preview_offset),
               ("边界情况", lambda: verify_edges(app)),
               ("手写笔迹", lambda: verify_brush(app)),
@@ -2075,7 +2281,9 @@ def main():
               ("音乐同步",lambda: verify_music_sync(app)),
               ("边界回归",lambda: verify_v041_boundaries(app)),
               ("工作台流程",lambda: verify_workbench_workflow(app)),
-              ("界面诊断回归",lambda: verify_design_flow(app))]
+              ("界面诊断回归",lambda: verify_design_flow(app)),
+              ("局部特效回归",verify_effect_region),
+              ("静帧预览回归",lambda: verify_static_preview(app))]
     timings = []
     try:
         for name, fn in stages:
