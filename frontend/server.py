@@ -287,22 +287,25 @@ def make_proxy(entry):
         entry["proxy_folder"]=folder
         target=Path(folder)/"preview.mp4"
         ffmpeg=str(ROOT/"ffmpeg.exe")
-        vf=G._square_fit_filter(1280,720)+",pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        vf=G._square_fit_filter(min(1280,entry["info"]["w"]),min(720,entry["info"]["h"]))+",pad=ceil(iw/2)*2:ceil(ih/2)*2"
         cmd=[ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-i",entry["path"],
              "-map","0:V:0","-map","0:a:0?","-sn","-dn","-vf",vf,"-c:v","libx264",
              "-preset","ultrafast","-crf","23","-pix_fmt","yuv420p","-vsync","vfr",
              "-c:a","aac","-af","aresample=async=1:first_pts=0","-t",str(entry["info"]["dur"]),
              "-movflags","+faststart","-y",str(target)]
-        proc=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                              creationflags=G.CREATE_NO_WINDOW)
-        try:
-            while proc.poll() is None:
-                if entry["cancel"].wait(.1):
-                    proc.kill();proc.wait();entry["proxy_status"]="cancelled";return
-            if proc.returncode or not target.is_file():
-                entry["proxy_status"]="error";entry["proxy_error"]="FFmpeg 无法创建兼容预览";return
-        finally:
-            if proc.poll() is None:proc.kill();proc.wait()
+        with tempfile.TemporaryFile() as error_log:
+            proc=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=error_log,
+                                  creationflags=G.CREATE_NO_WINDOW)
+            try:
+                while proc.poll() is None:
+                    if entry["cancel"].wait(.1):
+                        proc.kill();proc.wait();entry["proxy_status"]="cancelled";return
+                if proc.returncode or not target.is_file():
+                    error_log.seek(0);detail=error_log.read().decode("utf-8",errors="replace").strip()
+                    entry["proxy_status"]="error";entry["proxy_error"]="FFmpeg 无法创建兼容预览："+detail[-350:]
+                    return
+            finally:
+                if proc.poll() is None:proc.kill();proc.wait()
         if entry["cancel"].is_set():entry["proxy_status"]="cancelled";return
         entry["proxy_path"]=target;entry["proxy_status"]="ready"
     except Exception as exc:

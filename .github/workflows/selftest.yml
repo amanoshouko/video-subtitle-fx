@@ -60,13 +60,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run real frontend engine and export tests
         run: python frontend/smoke_test.py
-      - name: Install test browser
+      - name: Verify desktop Edge browser
         working-directory: frontend
-        run: npx playwright install chromium
+        run: |
+          $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'
+          if (!(Test-Path -LiteralPath $edge)) { npx playwright install msedge; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
       - name: Run actual browser workbench regression
         working-directory: frontend
         env:
-          SUBFX_BROWSER_CHANNEL: bundled
+          SUBFX_BROWSER_CHANNEL: msedge
         run: npm run test:ui
       - name: Package offline frontend
         run: |
