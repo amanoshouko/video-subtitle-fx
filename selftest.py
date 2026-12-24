@@ -776,7 +776,20 @@ def verify_media_timeline_v062():
         sar=root/"anamorphic.mp4"
         make("-f","lavfi","-i","testsrc=size=160x90:rate=10:duration=1",
              "-c:v","libx264","-pix_fmt","yuv420p",base)
-        make("-i",base,"-c","copy","-metadata:s:v:0","rotate=90",rotated)
+        # FFmpeg 6+ moved rotation metadata to an input option; the
+        # bundled older build uses the stream metadata setter instead.
+        helptext=subprocess.run([ff,"-hide_banner","-h","full"],capture_output=True,
+                                text=True,errors="replace",creationflags=G.CREATE_NO_WINDOW)
+        if "-display_rotation" in (helptext.stdout+helptext.stderr):
+            make("-display_rotation:v:0","90","-i",base,"-c","copy",rotated)
+        else:
+            make("-i",base,"-c","copy","-metadata:s:v:0","rotate=90",rotated)
+        source_meta=subprocess.run([ff,"-hide_banner","-i",str(rotated)],
+                                  capture_output=True,text=True,errors="replace",
+                                  creationflags=G.CREATE_NO_WINDOW).stderr
+        # Do not accept a fixture that silently failed to set rotation.
+        import re
+        assert re.search(r"rotation of\s*[+-]?90(?:\.0+)?\s*degrees",source_meta,re.I),source_meta
         make("-f","lavfi","-i","testsrc=size=160x90:rate=10:duration=1",
              "-vf","setsar=2/1","-c:v","libx264","-pix_fmt","yuv420p",sar)
         with patch.object(G,"find_tool",side_effect=lambda name:None if name=="ffprobe" else find(name)):
@@ -786,7 +799,8 @@ def verify_media_timeline_v062():
         simg=G.grab_frame(str(sar),.4)
         check("旋转90度视频探测和真实暂停底图同为竖屏",
               (rinfo["w"],rinfo["h"])==(90,160) and rimg is not None
-              and abs(rimg.width/rimg.height-90/160)<.003)
+              and abs(rimg.width/rimg.height-90/160)<.003,
+              f"probe={rinfo}; bottom={rimg.size if rimg else None}")
         check("非方形像素转为正确显示比例后底图不拉伸",
               abs(sinfo["w"]/sinfo["h"]-32/9)<.003 and simg is not None
               and abs(simg.width/simg.height-32/9)<.02)
