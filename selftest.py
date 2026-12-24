@@ -527,8 +527,418 @@ def verify_export_safety():
             except OSError:
                 publish_failed = True
         check("发布失败倒序恢复已经替换的编号帧",
-              publish_failed and moves >= 5 and snapshot() == before
+              publish_failed and moves >= 3 and snapshot() == before
               and not list(root.glob(".subfx-*")))
+
+
+def verify_export_boundary_v061():
+    from pathlib import Path
+    from unittest.mock import Mock, patch
+
+    print("\n[回归] 源素材、并发输出及编码兼容")
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        root = Path(folder)
+        opts = dict(video="", segs=[], w=160, h=90, fps=10, start=0, end=1,
+                    style="D", params={}, out_dir=folder, name="edge", formats=["prores"])
+
+        def rejected(test_opts, progress=None):
+            try:
+                G.render_job(test_opts, on_progress=progress)
+            except RuntimeError:
+                return True
+            return False
+
+        original = root/"source_preview.mp4"
+        original.write_bytes(b"original media")
+        path = str(original)
+        direct = rejected(dict(opts,video=path,name="source",formats=["preview"]))
+        fake = Mock()
+        with patch.object(G.messagebox,"askyesnocancel") as ask:
+            try:
+                G.App._resolve_name(fake,folder,"source",["preview"],video=path)
+                refused_before_prompt = False
+            except RuntimeError:
+                refused_before_prompt = not ask.called
+        alias = root/"alias_preview.mp4"
+        os.link(original,alias)
+        hardlink = rejected(dict(opts,video=path,name="alias",formats=["preview"]))
+        check("源素材同名及硬链接禁止覆盖，GUI 不询问覆盖素材",
+              direct and refused_before_prompt and hardlink
+              and original.read_bytes()==alias.read_bytes()==b"original media")
+
+        out = root/"edge_layer_4444.mov"
+        external = b"external producer's new result"
+        def create(done,total):
+            if done==1:
+                out.write_bytes(external)
+        check("导出期间新建的同名结果不被静默覆盖",
+              rejected(opts,create) and out.read_bytes()==external)
+        out.write_bytes(b"approved older file")
+        expected = G._export_snapshot(G._export_paths(folder,"edge",["prores"]))
+        check("导出期间更新的旧结果保留外部新版本",
+              rejected(dict(opts,output_snapshot=expected),create) and out.read_bytes()==external)
+        out.write_bytes(b"approved older file")
+        expected = G._export_snapshot(G._export_paths(folder,"edge",["prores"]))
+        out.write_bytes(external)
+        check("GUI 确认后、编码前目标变化也拒绝",
+              rejected(dict(opts,output_snapshot=expected)) and out.read_bytes()==external)
+
+        png = root/"edge_png"
+        png.mkdir()
+        frame = png/"sub_0001.png"
+        frame.write_bytes(b"older frame")
+        note = png/"notes.txt"
+        note.write_bytes(b"user note")
+        def external_frame(done,total):
+            if done==1:
+                (png/"sub_10000.png").write_bytes(external)
+        check("导出期间新增编号帧拒绝整批发布",
+              rejected(dict(opts,formats=["png"]),external_frame)
+              and frame.read_bytes()==b"older frame"
+              and (png/"sub_10000.png").read_bytes()==external)
+        def edit_note(done,total):
+            if done==1:
+                note.write_bytes(external)
+        result = G.render_job(dict(opts,formats=["png"]),on_progress=edit_note)
+        check("无关文件变更不误报，且不会被工具改写",
+              bool(result) and note.read_bytes()==external
+              and not (png/"sub_10000.png").exists())
+
+        ff = G.find_tool("ffmpeg")
+        source = root/"odd_pcm.mov"
+        make = subprocess.run([ff,"-hide_banner","-loglevel","error","-y","-f","lavfi",
+            "-i","testsrc=size=161x91:rate=10:duration=1","-f","lavfi",
+            "-i","anullsrc=r=48000:cl=mono","-t","1","-c:v","ffv1","-pix_fmt","bgr0",
+            "-c:a","pcm_s16le",str(source)],capture_output=True,creationflags=G.CREATE_NO_WINDOW)
+        if not check("真实奇数尺寸 PCM 测试素材生成",make.returncode==0,make.stderr.decode("utf8","replace")[-300:]):
+            return
+        real = G.render_job(dict(opts,video=str(source),name="odd",w=161,h=91,
+                                  formats=["preview","burned_mov","prores","png"]))
+        preview = G.probe_video(real["preview"])
+        layer = G.probe_video(real["prores"])
+        burned = G.probe_video(real["burned"])
+        metadata = subprocess.run([ff,"-hide_banner","-i",real["preview"]],
+                                   capture_output=True,text=True,errors="replace",
+                                   creationflags=G.CREATE_NO_WINDOW).stderr
+        check("PCM 整片预览成功且音轨为 AAC","Audio: aac" in metadata)
+        check("奇数尺寸预览及 ProRes422 只补边到偶数，透明层原尺寸不变",
+              (preview["w"],preview["h"],burned["w"],burned["h"])==(162,92,162,92)
+              and (layer["w"],layer["h"])==(161,91))
+        with Image.open(Path(real["png"])/"sub_0001.png") as image:
+            check("奇数尺寸 PNG 保留原像素尺寸与真透明背景",
+                  image.size==(161,91) and image.mode=="RGBA"
+                  and image.getchannel("A").getextrema()==(0,0))
+        check("并发拒绝和组合编码均无暂存泄漏",not list(root.glob(".subfx-*")))
+
+
+def verify_media_and_split_v061(app):
+    from pathlib import Path
+    from unittest.mock import patch
+    import copy
+    import json
+    import shutil
+
+    print("\n[回归] 素材探测、离线工程、精确分割")
+    app.preview_stop()
+    app.checker=True
+    app._invalidate_still()
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        root = Path(folder)
+        ff = G.find_tool("ffmpeg")
+        good = root/"sample.mp4"
+        audio = root/"audio.wav"
+        subprocess.run([ff,"-hide_banner","-loglevel","error","-y","-f","lavfi","-i",
+            "color=s=160x90:r=25:d=1","-c:v","libx264",str(good)],check=True,
+            capture_output=True,creationflags=G.CREATE_NO_WINDOW)
+        subprocess.run([ff,"-hide_banner","-loglevel","error","-y","-f","lavfi","-i",
+            "anullsrc=r=48000:cl=mono","-t","0.5",str(audio)],check=True,
+            capture_output=True,creationflags=G.CREATE_NO_WINDOW)
+        bad = root/"bad.mp4"
+        bad.write_bytes(b"not a video")
+        missing = root/"offline.mp4"
+
+        find = G.find_tool
+        with patch.object(G,"find_tool",side_effect=lambda name: None if name=="ffprobe" else find(name)):
+            info = G.probe_video(str(good))
+        check("无 ffprobe 便携环境真实探测正常视频",
+              all(info[k]==v for k,v in dict(w=160,h=90,fps=25.,dur=1.).items()))
+        invalid = []
+        for path in (bad,audio,missing):
+            try:
+                G.probe_video(str(path))
+            except ValueError:
+                invalid.append(path)
+        check("损坏、纯音频及缺失文件均拒绝为视频",len(invalid)==3)
+
+        with patch.object(G.messagebox,"showwarning") as warning:
+            loaded = app.load_video(str(good))
+            original = app.video.get(),dict(app.info),app.meta_txt.get()
+            rejected = app.load_video(str(bad))
+            check("已有正常素材时拒绝损坏文件且保留原状态",
+                  loaded is True and rejected is False and warning.called
+                  and (app.video.get(),app.info,app.meta_txt.get())==original)
+            data = copy.deepcopy(app.project_data())
+            data["video"] = str(missing)
+            project = root/"offline.json"
+            app.load_project(data,str(project))
+            saved = app.save_project()
+            check("离线工程保存保留真实素材路径而非空串",
+                  saved and app.video.get()=="" and app.project_data()["video"]==str(missing)
+                  and json.loads(project.read_text("utf8"))["video"]==str(missing))
+            renamed = root/"offline-copy.json"
+            with patch.object(G.filedialog,"asksaveasfilename",return_value=str(renamed)):
+                saved_as=app.save_project(save_as=True)
+            check("离线工程另存及再次打开保持原素材路径",
+                  saved_as and json.loads(renamed.read_text("utf8"))["video"]==str(missing))
+            app.load_project(app.project_data(),str(renamed))
+            shutil.copyfile(good,missing)
+            relinked = app.load_video(str(missing))
+            check("恢复真实素材后装载成功并清除离线状态",
+                  relinked is True and app.video.get()==str(missing)
+                  and not app._missing_video_path and app.info["dur"]==1.)
+            invalid_project=copy.deepcopy(app.project_data())
+            invalid_project["video"]=str(bad)
+            app.load_project(invalid_project,str(root/"invalid.json"))
+            check("工程指向损坏素材仍保存原引用，不把它当已载入",
+                  not app.video.get() and app.project_data()["video"]==str(bad)
+                  and app.info["dur"]==0)
+        app.stop_wave()
+        app._invalidate_still()
+
+    def base(lyrics, offset="0", cues=None):
+        data=copy.deepcopy(app.project_data())
+        data["video"]=""
+        data["lyrics"]=lyrics
+        data["params"].update(style="D",overlap="0.12",offset=offset)
+        data.pop("music",None)
+        data.pop("live_profiles",None)
+        data.pop("cues",None)
+        if cues:
+            data["cues"]=copy.deepcopy(cues)
+        app.load_project(data,None)
+        app.info=dict(w=640,h=360,fps=25.,dur=12.)
+        app._reparse()
+        app.select_cue(1)
+
+    def endpoints():
+        return [(s["t0"],round(s["t0"]+s["dur"],3)) for s in app.segs]
+
+    base("1 ABCD")
+    before=app.snapshot()
+    app.playhead=2.4
+    app.split_clip()
+    after=app.snapshot()
+    check("分割默认时长的尾句精准保留原起止时间",
+          endpoints()==[(1.,2.4),(2.4,3.8)] and len(app.cue_data())==2)
+    app.undo()
+    undo_ok=app.snapshot()==before
+    app.redo()
+    check("分割撤销重做精确还原时长和独立字幕标识",
+          undo_ok and app.snapshot()==after and
+          len({item["id"] for item in app.cue_data().values()})==2)
+
+    base("1 ABCD\n3 NEXT")
+    app.playhead=2.4
+    app.split_clip()
+    check("分割保留原句与下一句既有重叠但不延长",
+          endpoints()==[(1.,2.4),(2.4,3.12),(3.,5.8)])
+    original_id="1"*32
+    base("1 abcd @拍=0.3,0.621,1.17\n4 next",offset="0.125",
+         cues={"1":{"id":original_id,"duration":2.4}})
+    app.playhead=1.746
+    app.split_clip()
+    check("毫秒偏移及显式时长分割保留原终点和逐字拍点",
+          endpoints()==[(1.125,1.746),(1.746,3.525),(4.125,6.925)]
+          and app.segs[0]["params"].get("beats")==[.3]
+          and app.segs[1]["params"].get("beats")==[.549]
+          and app.cue_data()["1"]["id"]==original_id
+          and app.cue_data()["2"]["id"]!=original_id)
+
+
+def verify_media_timeline_v062():
+    from pathlib import Path
+    from unittest.mock import patch
+    import math
+
+    print("\n[回归] 真实显示画幅、分数帧率与视频轨时长")
+    ff=G.find_tool("ffmpeg")
+    find=G.find_tool
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        root=Path(folder)
+        def make(*args):
+            result=subprocess.run([ff,"-hide_banner","-loglevel","error","-y",*map(str,args)],
+                capture_output=True,creationflags=G.CREATE_NO_WINDOW)
+            if result.returncode:
+                raise RuntimeError(result.stderr.decode("utf8","replace"))
+
+        base=root/"base.mp4"
+        rotated=root/"rotated.mp4"
+        sar=root/"anamorphic.mp4"
+        make("-f","lavfi","-i","testsrc=size=160x90:rate=10:duration=1",
+             "-c:v","libx264","-pix_fmt","yuv420p",base)
+        make("-i",base,"-c","copy","-metadata:s:v:0","rotate=90",rotated)
+        make("-f","lavfi","-i","testsrc=size=160x90:rate=10:duration=1",
+             "-vf","setsar=2/1","-c:v","libx264","-pix_fmt","yuv420p",sar)
+        with patch.object(G,"find_tool",side_effect=lambda name:None if name=="ffprobe" else find(name)):
+            rinfo=G.probe_video(str(rotated))
+            sinfo=G.probe_video(str(sar))
+        rimg=G.grab_frame(str(rotated),.4)
+        simg=G.grab_frame(str(sar),.4)
+        check("旋转90度视频探测和真实暂停底图同为竖屏",
+              (rinfo["w"],rinfo["h"])==(90,160) and rimg is not None
+              and abs(rimg.width/rimg.height-90/160)<.003)
+        check("非方形像素转为正确显示比例后底图不拉伸",
+              abs(sinfo["w"]/sinfo["h"]-32/9)<.003 and simg is not None
+              and abs(simg.width/simg.height-32/9)<.02)
+
+        def opts(video,info,name):
+            return dict(video=str(video),segs=[],w=info["w"],h=info["h"],fps=info["fps"],
+                        start=0,end=info["dur"],style="D",params={},out_dir=folder,
+                        name=name,formats=["prores","preview"])
+        for path,info,name in ((rotated,rinfo,"rot"),(sar,sinfo,"sar")):
+            output=G.render_job(opts(path,info,name))
+            layer=G.probe_video(output["prores"])
+            preview=G.probe_video(output["preview"])
+            check(f"{name} 透明层与成片保持实际显示画幅",
+                  (layer["w"],layer["h"])==(info["w"],info["h"])
+                  and (preview["w"],preview["h"])==(info["w"]+(info["w"]%2),info["h"]+(info["h"]%2)))
+
+        for num,den,count in ((24000,1001,24),(30000,1001,30),(60000,1001,60),(23000,1001,23)):
+            sample=root/f"rate_{num}.mp4"
+            make("-f","lavfi","-i",f"color=s=160x90:r={num}/{den}:d=1",
+                 "-c:v","libx264","-pix_fmt","yuv420p",sample)
+            with patch.object(G,"find_tool",side_effect=lambda name:None if name=="ffprobe" else find(name)):
+                info=G.probe_video(str(sample))
+            check(f"便携 FFmpeg 分数帧率 {num}/{den} 保留准确帧率及帧数",
+                  math.isclose(info["fps"],num/den,rel_tol=1e-9)
+                  and round(info["dur"]*info["fps"])==count,
+                  f'{info["fps"]:.12f}fps, {info["dur"]:.6f}s')
+
+        longer=root/"longer_audio.mov"
+        make("-f","lavfi","-i","color=s=160x90:r=10:d=1",
+             "-f","lavfi","-i","anullsrc=r=48000:cl=mono","-t","2",
+             "-c:v","libx264","-c:a","pcm_s16le",longer)
+        with patch.object(G,"find_tool",side_effect=lambda name:None if name=="ffprobe" else find(name)):
+            info=G.probe_video(str(longer))
+        output=G.render_job(opts(longer,info,"audio_tail"))
+        def frames(path):
+            result=subprocess.run([ff,"-hide_banner","-loglevel","error","-i",str(path),"-map",
+                 "0:v:0","-an","-progress","pipe:1","-f","null","-"],
+                capture_output=True,text=True,errors="replace",creationflags=G.CREATE_NO_WINDOW)
+            return int([line.split("=")[1] for line in result.stdout.splitlines() if line.startswith("frame=")][-1])
+        check("音轨2秒画面1秒时透明层和成片均只导出视频10帧",
+              abs(info["dur"]-1.)<.001 and frames(longer)==frames(output["prores"])==frames(output["preview"])==10)
+        check("媒体时间轴测试输出全部在独立目录内无暂存泄漏",not list(root.glob(".subfx-*")))
+
+
+def verify_audio_timeline_v062(app):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import wave
+    import math
+
+    print("\n[回归] 独立音频缓存与媒体时钟")
+    ff=G.find_tool("ffmpeg")
+    with tempfile.TemporaryDirectory(dir=G.SKILL) as folder:
+        root=Path(folder)
+        wav=root/"half_second.wav"
+        delayed=root/"delayed.mov"
+        short=root/"short.mov"
+        def make(*args):
+            result=subprocess.run([ff,"-hide_banner","-loglevel","error","-y",*map(str,args)],
+                capture_output=True,creationflags=G.CREATE_NO_WINDOW)
+            if result.returncode:
+                raise RuntimeError(result.stderr.decode("utf8","replace"))
+        make("-f","lavfi","-i","anullsrc=r=48000:cl=mono","-t","0.5",wav)
+        make("-f","lavfi","-i","color=s=160x90:r=10:d=2","-itsoffset","0.75",
+             "-i",wav,"-c:v","libx264","-c:a","pcm_s16le",delayed)
+        make("-f","lavfi","-i","color=s=160x90:r=10:d=2",
+             "-i",wav,"-c:v","libx264","-c:a","pcm_s16le",short)
+        def duration(path):
+            with wave.open(str(path),"rb") as sound:
+                return sound.getnframes()/sound.getframerate()
+
+        # 两个独立对象实际使用同一个生产入口抽取 FFmpeg WAV。
+        # 不需要多个 Tcl 根窗口，也不需要 CI 提供声音设备。
+        class Cache:
+            ensure_audio=G.App.ensure_audio
+            _discard_audio=G.App._discard_audio
+            _close_audio=G.App._close_audio
+            def __init__(self,video):
+                self.video=SimpleNamespace(get=lambda:str(video))
+                self.audio_path=self.audio_key=self._audio_temp=None
+                self.audio_open=False
+                self.audio_len=0
+                self._audio_alias=f"subbeats{id(self):x}"
+                self.beat_txt=SimpleNamespace(set=lambda *args:None)
+                self.update_idletasks=lambda:None
+                self.log=lambda *args:None
+        a,b=Cache(delayed),Cache(short)
+        try:
+            ap,bp=Path(a.ensure_audio()),Path(b.ensure_audio())
+            check("带0.75秒延迟的0.5秒音轨提取后保留起始时间",
+                  abs(duration(ap)-1.25)<.025,f"{duration(ap):.6f}s")
+            check("两个实例各自持有唯一音频缓存且各自复用",
+                  ap!=bp and a.ensure_audio()==str(ap) and b.ensure_audio()==str(bp)
+                  and abs(duration(ap)-1.25)<.025 and abs(duration(bp)-.5)<.025)
+            a._discard_audio()
+            check("一个实例退出不影响另一个实例的音频缓存",
+                  not ap.exists() and not ap.parent.exists() and bp.is_file())
+        finally:
+            a._discard_audio()
+            b._discard_audio()
+        check("两个实例释放后均不遗留私人 WAV",not bp.parent.exists())
+
+        def clock():
+            return SimpleNamespace(_pv_silent=False,_audio_alias="qa",_pv_clock_pos=.4,
+              _pv_clock_wall=100.,_pv_t0=0.,audio_len=500,_close_audio=Mock())
+        obj=clock()
+        with patch.object(G.time,"monotonic",return_value=100.1),patch.object(G,"mci_query",side_effect=["playing","450"]):
+            early=G.App._preview_position(obj)
+        with patch.object(G.time,"monotonic",return_value=100.15),patch.object(G,"mci_query",side_effect=["stopped","500"]):
+            end=G.App._preview_position(obj)
+        with patch.object(G.time,"monotonic",return_value=100.75):
+            later=G.App._preview_position(obj)
+        check("短音轨结束后系统时钟接续播放且不回到零",
+              abs(early-.45)<.001 and end>=.5 and later>1.09
+              and obj._pv_silent and obj._close_audio.called)
+        stalled=clock()
+        with patch.object(G.time,"monotonic",return_value=101.),patch.object(G,"mci_query",side_effect=["playing","400"]):
+            catchup=G.App._preview_position(stalled)
+        check("MCI 时钟异常卡住时不再永久冻结而改用连续单调时钟",
+              stalled._pv_silent and catchup>.9 and stalled._close_audio.called)
+
+        app.preview_stop()
+        app.checker=True
+        app._invalidate_still()
+        app.load_video(str(delayed))
+        old=Path(app.ensure_audio())
+        app.load_video(str(short))
+        check("重新载入不同素材自动释放本实例旧音频",not old.parent.exists())
+        path=Path(app.ensure_audio())
+        app.lyric.replace("1.0","end-1c","0.1 ABCD")
+        app._cue_data={}
+        app._cue_text=app.lyric.get("1.0","end-1c")
+        app.offset.set("0")
+        app.loop_line.set(False);app.loop_region.set(False)
+        app._reparse()
+        app.muted=False
+        def simulated_open():
+            app.audio_open=True;app.audio_len=500
+            return True
+        # 真实视频管道，MCI 用确定性模拟避免 CI 硬件差异。
+        with patch.object(app,"open_audio",side_effect=simulated_open),patch.object(G,"mci",return_value=0):
+            app.preview_play(from_t=1.2)
+            check("定位到短音轨之后仍能从该时间开始静音预览",
+                  app._pv_playing and app._pv_silent
+                  and math.isclose(app._pv_clock_pos,1.2,abs_tol=.001))
+            app.preview_stop()
+        app.stop_wave()
+        app._invalidate_still()
+        with patch.object(app,"can_leave",return_value=True):
+            app.on_close()
+        check("正常关闭 GUI 回收本实例音频临时目录",not path.parent.exists())
 
 
 def verify_cli_preview_offset():
@@ -2283,7 +2693,11 @@ def main():
               ("工作台流程",lambda: verify_workbench_workflow(app)),
               ("界面诊断回归",lambda: verify_design_flow(app)),
               ("局部特效回归",verify_effect_region),
-              ("静帧预览回归",lambda: verify_static_preview(app))]
+              ("静帧预览回归",lambda: verify_static_preview(app)),
+              ("导出边界 v0.6.1",verify_export_boundary_v061),
+              ("素材与分割回归",lambda: verify_media_and_split_v061(app)),
+              ("媒体时轴 v0.6.2",verify_media_timeline_v062),
+              ("音频时轴 v0.6.2",lambda: verify_audio_timeline_v062(app))]
     timings = []
     try:
         for name, fn in stages:

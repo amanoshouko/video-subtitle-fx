@@ -120,59 +120,127 @@ def pick_h264(ffmpeg):
     return "mpeg4"
 
 
-def probe_video(path):
-    """拿 宽/高/帧率/时长。优先 ffprobe，没有就用 ffmpeg -i 解析。"""
-    ffmpeg = find_tool("ffmpeg")
-    ffprobe = find_tool("ffprobe")
-    info = {"w": 1920, "h": 1080, "fps": 25.0, "dur": 0.0}
+def _fps_ratio(fps):
+    """FFmpeg 参数必须使用准确分数，而非 :g 舍入后的十进制帧率。"""
+    from fractions import Fraction
+    f = Fraction(float(fps)).limit_denominator(1000000)
+    return f"{f.numerator}/{f.denominator}"
 
-    if ffprobe:
-        out = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=width,height,r_frame_rate",
-             "-show_entries", "format=duration", "-of", "json", path],
-            capture_output=True, text=True, errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        ).stdout
+
+def _video_packet_duration(ffmpeg, path, format_seconds):
+    """不解码整片：只读视频压缩包时间戳，计算最后显示帧的结束时间。"""
+    from fractions import Fraction
+    # 长素材先尝试末尾 8 秒；音轨较长或无索引时可能没有视频包，才顺序扫描。
+    seeks = [["-sseof", "-8"], []] if format_seconds and format_seconds > 8 else [[]]
+    for seek in seeks:
         try:
-            j = json.loads(out)
-            st = j["streams"][0]
-            info["w"] = int(st["width"])
-            info["h"] = int(st["height"])
-            num, den = st.get("r_frame_rate", "25/1").split("/")
-            if float(den) > 0 and float(num) > 0:
-                info["fps"] = float(num) / float(den)
-            info["dur"] = float(j.get("format", {}).get("duration", 0) or 0)
-            if info["dur"] > 0:
-                return info
-        except Exception:
-            pass
-
-    if not ffmpeg:
-        return info
-    r = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
-                       capture_output=True, text=True, errors="replace",
-                       creationflags=CREATE_NO_WINDOW)
-    txt = r.stderr
-    m = PROBE_DUR.search(txt)
-    if m:
-        info["dur"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-    for line in txt.splitlines():
-        if "Video:" not in line:
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                 "-copyts", "-start_at_zero", *seek, "-i", path,
+                 "-map", "0:V:0", "-an", "-sn", "-dn", "-c:v", "copy",
+                 "-f", "framecrc", "-"],
+                capture_output=True, text=True, errors="replace", timeout=45,
+                creationflags=CREATE_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
             continue
-        m = PROBE_VID.search(line)
-        if m:
-            info["w"], info["h"] = int(m.group(1)), int(m.group(2))
-        m = PROBE_FPS.search(line)
-        if m:
-            try:
-                v = float(m.group(1))
-                if 1 <= v <= 240:
-                    info["fps"] = v
-            except ValueError:
-                pass
-        break
-    return info
+        if proc.returncode:
+            continue
+        tb = re.search(r"(?m)^#tb 0: (\d+)/(\d+)\s*$", proc.stdout)
+        if not tb or not int(tb[2]):
+            continue
+        last_pts = None
+        last_duration = 0
+        for line in proc.stdout.splitlines():
+            packet = re.match(r"^0,\s*-?\d+,\s*(-?\d+),\s*(\d+),", line)
+            if not packet:
+                continue
+            pts, duration = int(packet[1]), int(packet[2])
+            if last_pts is None or pts > last_pts:
+                last_pts, last_duration = pts, duration
+            elif pts == last_pts:
+                last_duration = max(last_duration, duration)
+        if last_pts is not None and last_duration > 0:
+            duration = float((last_pts + last_duration) * Fraction(int(tb[1]), int(tb[2])))
+            if math.isfinite(duration) and duration > 0:
+                return duration
+    raise ValueError("无法准确读取视频轨道时长（素材可能缺少有效的帧时间戳或探测超时）")
+
+
+def probe_video(path):
+    """以实际解码的显示画幅为准；帧率和视频轨道时长不取容器的近似值。"""
+    from fractions import Fraction
+    path = os.fspath(path)
+    if not os.path.isfile(path):
+        raise ValueError("找不到视频素材")
+    ffmpeg, ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
+    if not ffmpeg:
+        raise ValueError("找不到 FFmpeg，请检查工具运行环境")
+
+    # FFmpeg 自动旋转与后续预览/导出完全一致；showinfo 给出解码后的 SAR、
+    # 真实尺寸和精确 rational frame_rate（普通日志只有两位小数）。
+    try:
+        decoded = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-xerror", "-nostats",
+             "-i", path, "-map", "0:V:0", "-an", "-sn", "-dn",
+             "-frames:v", "1", "-vf", "showinfo", "-progress", "pipe:1", "-f", "null", "-"],
+            capture_output=True, text=True, errors="replace", timeout=12,
+            creationflags=CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("视频探测超时，请检查素材是否可读取") from exc
+    except OSError as exc:
+        raise ValueError("无法启动 FFmpeg 探测素材") from exc
+    if decoded.returncode or not re.search(r"(?m)^frame=\s*[1-9]\d*\s*$", decoded.stdout):
+        raise ValueError("视频无法解码或不含有效视频画面")
+    text = decoded.stderr
+    geometry = re.search(r"\bn:\s*0\s+.*?\bsar:(\d+)/(\d+)\s+s:(\d+)x(\d+)", text)
+    rate = re.search(r"config in time_base:.*?frame_rate:\s*(\d+)/(\d+)", text)
+    if not geometry or not rate or not int(rate[1]) or not int(rate[2]):
+        raise ValueError("无法读取可靠的视频显示尺寸或帧率")
+    fps = float(Fraction(int(rate[1]), int(rate[2])))
+    sar = Fraction(int(geometry[1]), int(geometry[2])) if int(geometry[1]) and int(geometry[2]) else Fraction(1)
+    w, h = int(geometry[3]), int(geometry[4])
+    # 非方形像素：扩充对应轴，保留原始采样数，不压缩另一条轴。
+    # 例如 SAR 2:1 的 160×90 使用 320×90 方像素；90° 旋转后的 SAR 会倒置。
+    if sar >= 1:
+        w = round(w * sar)
+    else:
+        h = round(h / sar)
+    if w <= 0 or h <= 0 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("无法读取有效的视频尺寸或帧率")
+
+    duration = None
+    # ffprobe 可用时，优先走视频流自身的明确时长和时间基，不读取音轨
+    # 更长时的容器 duration 作为视频时长。
+    if ffprobe:
+        try:
+            result = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "V:0",
+                 "-show_entries", "stream=duration_ts,time_base,start_time:format=start_time",
+                 "-of", "json", path], capture_output=True, text=True, errors="replace",
+                timeout=8, creationflags=CREATE_NO_WINDOW)
+            if result.returncode == 0:
+                j = json.loads(result.stdout)
+                st = j["streams"][0]
+                duration = float(int(st["duration_ts"]) * Fraction(st["time_base"]))
+                duration += float(st["start_time"]) - float(j["format"]["start_time"])
+                if not math.isfinite(duration) or duration <= 0:
+                    duration = None
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError,
+                KeyError, IndexError, ZeroDivisionError, OverflowError):
+            duration = None
+    if duration is None:
+        format_match = PROBE_DUR.search(text)
+        format_seconds = (int(format_match[1])*3600 + int(format_match[2])*60 +
+                          float(format_match[3])) if format_match else None
+        duration = _video_packet_duration(ffmpeg, path, format_seconds)
+    return dict(w=w, h=h, fps=fps, dur=duration)
+
+
+def _square_fit_filter(w, h):
+    # dar 包含解码器旋转后的 SAR；先按实际显示比例缩放再标为方像素。
+    dar = "(iw*if(gt(sar,0),sar,1)/ih)"
+    return (f"scale=w='max(1,round(min({w},{h}*{dar})))':"
+            f"h='max(1,round(min({h},{w}/{dar})))',setsar=1")
 
 
 def grab_frame(video, t, cancel=None):
@@ -185,8 +253,9 @@ def grab_frame(video, t, cancel=None):
     try:
         proc = subprocess.Popen(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-             "-ss", f"{max(0.0, t):.3f}", "-i", video, "-frames:v", "1",
-             "-vf", "scale=1280:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+             "-ss", f"{max(0.0, t):.9f}", "-i", video, "-map", "0:V:0", "-an", "-sn", "-dn",
+             "-frames:v", "1", "-vf", _square_fit_filter(1280, 1080),
+             "-f", "image2pipe", "-c:v", "png", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW)
         deadline = time.monotonic() + 12.
@@ -348,7 +417,6 @@ def check_overrun(segs, vdur):
 
 
 # --------------------------------------------------------------- 音频（点拍用）
-ALIAS = "subbeats"
 try:
     import ctypes
     from ctypes import wintypes
@@ -429,6 +497,77 @@ def prepare_segment(seg, style, params, scale=1., kana=False, source=None):
     return result
 
 
+_OUTPUT_SUFFIXES = {"prores": ("prores", "_layer_4444.mov"),
+                    "webm": ("webm", "_layer_vp9.webm"),
+                    "preview": ("preview", "_preview.mp4"),
+                    "burned_mov": ("burned", "_burned.mov"),
+                    "png": ("png", "_png")}
+_FRAME_NAME = re.compile(r"sub_[0-9]{4,}\.png", re.IGNORECASE)
+
+
+def _export_paths(out_dir, name, formats):
+    return {key: os.path.join(out_dir, name + suffix)
+            for fmt, (key, suffix) in _OUTPUT_SUFFIXES.items() if fmt in formats}
+
+
+def _entry_stamp(path, directory=False):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    # 目录只比身份（无关的非编号文件不能导致误报）。
+    identity = (info.st_dev, info.st_ino, info.st_mode,
+                getattr(info, "st_file_attributes", 0))
+    if directory and os.path.isdir(path) and not os.path.islink(path):
+        return identity
+    return identity + (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _export_snapshot(paths):
+    """只记录已选择的目标及严格编号 PNG，不访问其它用户文件。"""
+    result = {}
+    for key, target in paths.items():
+        stamp = _entry_stamp(target, directory=key == "png")
+        frames = {}
+        # Windows junction 在 Python 3.11 不一定被 islink 识别；绝不遍历重解析点。
+        if (key == "png" and stamp is not None and os.path.isdir(target)
+                and not os.path.islink(target) and not (stamp[3] & 0x400)):
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    if _FRAME_NAME.fullmatch(entry.name):
+                        frames[entry.name] = _entry_stamp(entry.path)
+        result[key] = (stamp, frames)
+    return result
+
+
+def _check_source_collision(video, paths, snapshot):
+    if not video:
+        return
+    source = os.path.normcase(os.path.realpath(video))
+    for key, target in paths.items():
+        targets = [target]
+        if key == "png":
+            targets.extend(os.path.join(target, n) for n in snapshot[key][1])
+            # 尚未生成的编号帧也是目标（例如输入在当前序列目录）。
+            real = os.path.normcase(os.path.realpath(target))
+            if os.path.dirname(source) == real and _FRAME_NAME.fullmatch(os.path.basename(source)):
+                raise RuntimeError("输入视频与输出路径相同，请换一个输出文件名或目录")
+        for path in targets:
+            if os.path.normcase(os.path.realpath(path)) == source:
+                raise RuntimeError("输入视频与输出路径相同，请换一个输出文件名或目录")
+            try:
+                same = os.path.samefile(video, path)
+            except FileNotFoundError:
+                same = False
+            if same:
+                raise RuntimeError("输入视频与输出路径相同，请换一个输出文件名或目录")
+
+
+def _check_export_snapshot(paths, expected):
+    if _export_snapshot(paths) != expected:
+        raise RuntimeError("导出目标在确认后发生变化，已停止发布；请重新确认同名文件")
+
+
 def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
     """渲染 + 编码，全程走管道，不落中间 PNG（除非你要求 PNG 序列）。
 
@@ -455,6 +594,15 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
     fmts = list(opts.get("formats") or ["prores"])
     if not fmts:
         fmts = ["prores"]
+
+    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|]', name):
+        raise ValueError("文件名无效")
+    paths = _export_paths(out_dir, name, fmts)
+    expected = opts.get("output_snapshot")
+    if expected is None:
+        expected = _export_snapshot(paths)
+    _check_export_snapshot(paths, expected)
+    _check_source_collision(video, paths, expected)
 
     params = dict(opts["params"])
     if opts.get("font"):
@@ -491,8 +639,6 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
 
     # 同盘暂存所有格式：渲染、编码或取消失败时，一个旧产物也不动。
     # 只在所有编码器正常退出后发布，PNG 的旧编号帧也在同一次发布中替换。
-    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|]', name):
-        raise ValueError("文件名无效")
     if cancelled():
         log("已取消")
         return None
@@ -527,8 +673,9 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
                 kill_encoders()
                 return
 
+    fps_expr = _fps_ratio(fps)
     raw_in = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
-              "-r", f"{fps:g}", "-i", "-"]
+              "-r", fps_expr, "-i", "-"]
 
     def target(key, suffix):
         filename = f"{name}{suffix}"
@@ -566,20 +713,29 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
         overlays = []
         if "preview" in fmts:
             overlays.append(("preview", target("preview", "_preview.mp4"),
-                             ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "aac" if start>0 else "copy"]))
+                             ["-c:v"] + vargs + ["-pix_fmt", "yuv420p", "-c:a", "aac"]))
         if "burned_mov" in fmts:
             overlays.append(("burned", target("burned", "_burned.mov"),
                              ["-c:v", "prores_ks", "-profile:v", "2",
                               "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le", "-ar", "48000"]))
         if overlays:
-            fc = (f"[0:v]fps={fps:g},scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[bg];"
+            fit = _square_fit_filter(w, h)
+            fc = (f"[0:V:0]fps={fps_expr},{fit},"
+                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[bg];"
                   f"[bg][1:v]overlay=0:0:format=auto[out]")
             # 输入 seek 的时间戳归零；输出用 -t 固定区间长度。
             prev_in = ["-ss", f"{start:.9f}"] if start > 0 else []
             dur = total/fps
             for key, path, tail in overlays:
-                spawn(key, [*prev_in, "-i", video, *raw_in, "-filter_complex", fc,
+                filters = fc
+                if w % 2 or h % 2:
+                    # 在 RGB 画布先合成原始尺寸，避免色度子采样提前裁掉奇数边缘。
+                    # 最后只在右侧/底部补至偶数，不缩放或移动字幕和素材。
+                    ew, eh = w + w % 2, h + h % 2
+                    filters = (f"[0:V:0]fps={fps_expr},format=rgba,{fit},"
+                               f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2[bg];"
+                               f"[bg][1:v]overlay=0:0:format=rgb,pad={ew}:{eh}:0:0[out]")
+                spawn(key, [*prev_in, "-i", video, *raw_in, "-filter_complex", filters,
                             "-map", "[out]", "-map", "0:a?", "-t", f"{dur:.9f}", *tail], path)
 
         if "png" in fmts:
@@ -679,7 +835,8 @@ def render_job(opts, on_log=None, on_progress=None, should_cancel=None):
             watcher.join()
         check_cancel()
         try:
-            _publish_outputs(stage, staged, outs, check_cancel)
+            _check_source_collision(video, paths, expected)
+            _publish_outputs(stage, staged, outs, check_cancel, expected)
         except _ExportRecoveryError:
             # 尽最大努力恢复旧产物；若 Windows 拒绝恢复，不能再删除唯一备份。
             preserve_stage = True
@@ -714,7 +871,7 @@ class _ExportRecoveryError(RuntimeError):
     pass
 
 
-def _publish_outputs(stage, staged, outs, check_cancel):
+def _publish_outputs(stage, staged, outs, check_cancel, expected):
     """同卷重命名发布，覆盖时记录每一步以便失败后恢复旧产物。
 
     PNG 目录若已存在，只处理工具生成的数字帧，不搬动用户的其它文件。
@@ -728,15 +885,21 @@ def _publish_outputs(stage, staged, outs, check_cancel):
                      getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)) and
                 (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)))
 
+    _check_export_snapshot(outs, expected)
     backup = os.path.join(stage, ".previous")
     os.mkdir(backup)
-    operations = []  # (src, dst)；所有移动先计划、再执行，异常时倒序撤销。
+    operations = []  # (src, dst, old_stamp, directory)；计划、执行、倒序撤销。
+    final = {}
+
+    def plan(src, dst, stamp=None, directory=False):
+        operations.append((src, dst, stamp or _entry_stamp(src, directory), directory))
     for key, source in staged.items():
         target = outs[key]
         check_cancel()
         if key == "png":
             if not os.path.lexists(target):
-                operations.append((source, target))
+                plan(source, target, directory=True)
+                final[key] = _export_snapshot({key: source})[key]
                 continue
             if not ordinary(target, directory=True):
                 raise RuntimeError(f"PNG 输出位置不是普通目录：{target}")
@@ -747,36 +910,84 @@ def _publish_outputs(stage, staged, outs, check_cancel):
                     if re.fullmatch(r"sub_[0-9]{4,}\.png", entry.name, re.IGNORECASE):
                         if not ordinary(entry.path):
                             raise RuntimeError(f"旧帧不是普通文件：{entry.path}")
-                        operations.append((entry.path, os.path.join(old_dir, entry.name)))
+                        plan(entry.path, os.path.join(old_dir, entry.name), expected[key][1].get(entry.name))
             with os.scandir(source) as listing:
                 for entry in listing:
                     if not ordinary(entry.path):
                         raise RuntimeError(f"新帧不是普通文件：{entry.path}")
-                    operations.append((entry.path, os.path.join(target, entry.name)))
+                    plan(entry.path, os.path.join(target, entry.name))
+            final[key] = (expected[key][0], _export_snapshot({key: source})[key][1])
         else:
             if not ordinary(source):
                 raise RuntimeError(f"未生成普通输出文件：{source}")
             if os.path.lexists(target):
                 if not ordinary(target):
                     raise RuntimeError(f"输出位置不是普通文件：{target}")
-                operations.append((target, os.path.join(backup, os.path.basename(target))))
-            operations.append((source, target))
+                plan(target, os.path.join(backup, os.path.basename(target)), expected[key][0])
+            plan(source, target)
+            final[key] = (_entry_stamp(source), {})
+
+    # 防止计划时或两次检查之间目标被另一个导出或外部程序改变。
+    _check_export_snapshot(outs, expected)
+
+    def stable(stamp):
+        # POSIX 重命名会改变 ctime，Windows 文件创建时间不变。
+        return stamp if os.name == "nt" or stamp is None or len(stamp) == 4 else stamp[:-1]
+
+    def stable_snapshot(snapshot):
+        return {key: (stable(stamp), {name: stable(info) for name, info in frames.items()})
+                for key, (stamp, frames) in snapshot.items()}
+
+    def move(src, dst):
+        if os.path.lexists(dst):
+            raise RuntimeError(f"发布时目标又出现了：{dst}")
+        if os.path.dirname(dst).startswith(backup + os.sep) or os.path.dirname(dst) == backup:
+            os.replace(src, dst)   # 目标在独占暂存内
+        elif os.name == "nt":
+            os.rename(src, dst)  # Windows 保证不覆盖同时出现的目标
+        else:
+            os.rename(src, dst)  # 非 Windows 的 CLI 兼容路径
 
     moved = []
     try:
-        for src, dst in operations:
+        for src, dst, stamp, directory in operations:
             check_cancel()
-            if os.path.lexists(dst):
-                raise RuntimeError(f"发布时目标又出现了：{dst}")
-            os.replace(src, dst)
-            moved.append((src, dst))
+            if _entry_stamp(src, directory) != stamp:
+                raise RuntimeError(f"发布时源文件发生变化：{src}")
+            # 现有 PNG 目录也可能在逐帧发布时被另一个程序整体换掉。
+            if "png" in outs and expected["png"][0] is not None:
+                if _entry_stamp(outs["png"], directory=True) != expected["png"][0]:
+                    raise RuntimeError("发布时 PNG 目录发生变化")
+            move(src, dst)
+            published_stamp = _entry_stamp(dst, directory)
+            moved.append((src, dst, published_stamp, directory))
+            if stable(published_stamp) != stable(stamp):
+                raise RuntimeError(f"发布时源文件发生变化：{src}")
+        check_cancel()
+        if stable_snapshot(_export_snapshot(outs)) != stable_snapshot(final):
+            raise RuntimeError("发布过程中目标发生变化，已停止发布")
     except BaseException as failure:
         rollback_errors = []
-        for src, dst in reversed(moved):
+        for src, dst, stamp, directory in reversed(moved):
             try:
+                if ("png" in outs and expected["png"][0] is not None
+                        and outs["png"] in (os.path.dirname(src), os.path.dirname(dst))
+                        and _entry_stamp(outs["png"], directory=True) != expected["png"][0]):
+                    raise RuntimeError("恢复时 PNG 目录已被替换")
                 if os.path.lexists(src):
                     raise RuntimeError(f"恢复位置又出现了：{src}")
-                os.replace(dst, src)
+                in_backup = os.path.dirname(dst).startswith(backup + os.sep) or os.path.dirname(dst) == backup
+                if not in_backup and _entry_stamp(dst, directory) != stamp:
+                    raise RuntimeError(f"恢复时外部程序已修改目标：{dst}")
+                if directory and not in_backup:
+                    # 不搬走其他程序在全新 PNG 目录里同时写入的文件。
+                    if stable_snapshot(_export_snapshot({"png": dst})) != stable_snapshot({"png": final["png"]}) or any(
+                            not _FRAME_NAME.fullmatch(n) for n in os.listdir(dst)):
+                        raise RuntimeError(f"恢复时输出目录已有外部文件：{dst}")
+                if os.name == "nt":
+                    os.rename(dst, src)
+                else:
+                    os.replace(dst, src)
             except (OSError, RuntimeError) as exc:
                 rollback_errors.append(str(exc))
         if rollback_errors:
@@ -978,6 +1189,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.minsize(1060, min(700,int(sh*.88)))
 
         self.video = tk.StringVar()
+        self._missing_video_path = ""
         self.out_dir = tk.StringVar()
         self.last_out = None
         self.name = tk.StringVar(value="subs")
@@ -1046,6 +1258,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         # 点拍器
         self.audio_path = None
         self.audio_key = None
+        self._audio_temp = None
+        self._audio_alias = f"subbeats{id(self):x}"
         self.audio_open = False
         self.audio_len = 0
         self.playing = False
@@ -1069,7 +1283,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._pv_job = None
         self._pv_q = None              # 后台线程读出来的帧往这塞
         self._pv_silent = False        # 无音轨时静音播放，用系统时钟代替音频时钟
-        self._pv_wall = 0.0
+        self._pv_clock_pos = 0.0
+        self._pv_clock_wall = 0.0
         self._pv_ctx = None
         self._pv_bytes = 0
         self._pv_segments = []
@@ -1127,55 +1342,101 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.timeline.bind("<ButtonRelease-1>", self._tl_release)
 
     # ---------------- 点拍器
+    def _close_audio(self):
+        if self.audio_open:
+            mci(f"stop {self._audio_alias}")
+            mci(f"close {self._audio_alias}")
+            self.audio_open = False
+        self.audio_len = 0
+
+    def _discard_audio(self):
+        """Release only this instance's private audio cache."""
+        self._close_audio()
+        self.audio_path = None
+        self.audio_key = None
+        if self._audio_temp is not None:
+            try:
+                self._audio_temp.cleanup()
+            except OSError as exc:
+                self.log(f"无法清理音频缓存 · {exc}")
+                return False
+            self._audio_temp = None
+        return True
+
     def ensure_audio(self):
-        """把视频里的音轨抽成 wav（mci 只吃 wav），换视频才重抽。"""
+        """Extract the audio on the media timeline, including leading silence."""
         v = self.video.get()
-        if not v or not os.path.exists(v):
-            return None
         try:
-            key = (v, os.path.getmtime(v))
-        except OSError:
-            key = (v, 0)
-        if self.audio_path and self.audio_key == key and os.path.exists(self.audio_path):
-            return self.audio_path
+            stat = os.stat(v)
+            if not os.path.isfile(v):
+                raise OSError("not a file")
+            key = (v, stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError):
+            self._discard_audio()
+            return None
+        if self.audio_key == key:
+            if self.audio_path is None or os.path.isfile(self.audio_path):
+                return self.audio_path
+        if not self._discard_audio():
+            return None
         ffmpeg = find_tool("ffmpeg")
         if not ffmpeg:
-            self.log("找不到 ffmpeg，抽不了音轨")
+            self.log("找不到 ffmpeg，无法提取音频")
             return None
-        out = os.path.join(tempfile.gettempdir(), "subs_beat_audio.wav")
-        self.beat_txt.set("正在从视频里抽音轨，稍等…")
+        self.beat_txt.set("正在从视频提取音频，请稍候…")
         self.update_idletasks()
-        r = subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-             "-i", v, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", out],
-            capture_output=True, creationflags=CREATE_NO_WINDOW)
-        if r.returncode != 0 or not os.path.exists(out):
-            self.log("抽音轨失败：" + r.stderr.decode("utf-8", "replace")[-400:])
+        try:
+            self._audio_temp = tempfile.TemporaryDirectory(prefix="subfx-audio-")
+            out = os.path.join(self._audio_temp.name, "audio.wav")
+            r = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+                 "-i", v, "-vn", "-af", "aresample=async=1:first_pts=0",
+                 "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", out],
+                capture_output=True, creationflags=CREATE_NO_WINDOW)
+        except OSError as exc:
+            self._discard_audio()
+            self.log(f"音频提取失败 · {exc}")
+            return None
+        if r.returncode != 0 or not os.path.isfile(out):
+            stderr = r.stderr.decode("utf-8", "replace")
+            self._discard_audio()
+            # Avoid repeatedly attempting the same video with no audio stream
+            # on every loop, while retaining retry for transient failures.
+            if "does not contain any stream" in stderr:
+                self.audio_key = key
+            self.log("音频提取失败：" + stderr[-400:])
             return None
         self.audio_path = out
         self.audio_key = key
         return out
 
     def open_audio(self):
+        if _winmm is None:
+            return False
         p = self.ensure_audio()
         if not p:
             return False
         if self.audio_open:
-            mci(f"close {ALIAS}")
-            self.audio_open = False
-        err = mci(f'open "{p}" type waveaudio alias {ALIAS}')
+            return True
+        err = mci(f'open "{p}" type waveaudio alias {self._audio_alias}')
         if err != 0:
             self.log(f"打不开音频（mci 错误码 {err}）")
             return False
         self.audio_open = True
+        if mci(f"set {self._audio_alias} time format milliseconds") != 0:
+            self._close_audio()
+            return False
         try:
-            self.audio_len = int(mci_query(f"status {ALIAS} length") or 0)
+            self.audio_len = int(mci_query(f"status {self._audio_alias} length") or 0)
         except (TypeError, ValueError):
             self.audio_len = 0
+        if self.audio_len <= 0:
+            self._close_audio()
+            return False
         return True
 
     def audio_pos(self):
-        v = mci_query(f"status {ALIAS} position") if self.audio_open else None
+        v = mci_query(f"status {self._audio_alias} position") if self.audio_open else None
         try:
             return int(v)
         except (TypeError, ValueError):
@@ -1186,18 +1447,18 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.preview_stop()
         if not self.audio_open and not self.open_audio():
             return
-        mode = mci_query(f"status {ALIAS} mode") or "stopped"
+        mode = mci_query(f"status {self._audio_alias} mode") or "stopped"
         if mode == "playing":
-            mci(f"pause {ALIAS}")
+            mci(f"pause {self._audio_alias}")
             self.playing = False
             self.btn_play.configure(text="▶ 播放")
         elif mode == "paused":
-            mci(f"resume {ALIAS}")
+            mci(f"resume {self._audio_alias}")
             self.playing = True
             self.btn_play.configure(text="暂停")
         else:
-            mci(f"seek {ALIAS} to 0")
-            mci(f"play {ALIAS}")
+            mci(f"seek {self._audio_alias} to 0")
+            mci(f"play {self._audio_alias}")
             self.playing = True
             self.btn_play.configure(text="暂停")
 
@@ -1213,8 +1474,8 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             if r["t0"] is not None:
                 base = r["t0"]
         ms = max(0, int((base - 1.2) * 1000))
-        mci(f"seek {ALIAS} to {ms}")
-        mci(f"play {ALIAS}")
+        mci(f"seek {self._audio_alias} to {ms}")
+        mci(f"play {self._audio_alias}")
         self.playing = True
         self.btn_play.configure(text="暂停")
 
@@ -1313,9 +1574,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         except Exception:
             pass
         self.btn_beat.configure(text="开始点拍")
-        if self.audio_open:
-            mci(f"close {ALIAS}")
-            self.audio_open = False
+        self._close_audio()
         self.playing = False
         self.btn_play.configure(text="▶ 播放")
         self.lyric.tag_remove("b_fixed", "1.0", "end")
@@ -1427,7 +1686,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             if self.beat_mode and self.playing:
                 self._tl_update(p / 1000)
             self.pos_txt.set(f"{fmt_mmss(p / 1000)} / {fmt_mmss(self.audio_len / 1000)}")
-            if self.playing and (mci_query(f"status {ALIAS} mode") or "") == "stopped":
+            if self.playing and (mci_query(f"status {self._audio_alias} mode") or "") == "stopped":
                 self.playing = False
                 self.btn_play.configure(text="▶ 播放")
         self.after(100, self._beat_tick)
@@ -1463,11 +1722,6 @@ class App(StudioMixin, EditorMixin, tk.Tk):
                     w.join(timeout=3.0)
                 except Exception:
                     pass
-        try:
-            if self.audio_open:
-                mci(f"close {ALIAS}")
-        except Exception:
-            pass
         self.destroy()
 
     # ---------------- 交互
@@ -1489,13 +1743,23 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self.load_video(p)
 
     def load_video(self, p):
+        # 校验成功前不改当前工程、播放头、素材路径或预览缓存。
+        try:
+            info = probe_video(p)
+        except (ValueError, OSError) as exc:
+            self.status.set("视频未载入 · " + str(exc))
+            self.log(f"[视频未载入] {p} · {exc}")
+            messagebox.showwarning("视频未载入", str(exc), parent=self)
+            return False
         self.preview_stop()
         if self.audio_open:
             self.beat_end()
+        self._discard_audio()
         self._pv_paused_at = None
         self._sync_play_btn()
         self.video.set(p)
-        self.info = probe_video(p)
+        self._missing_video_path = ""
+        self.info = info
         self.update_range_label()
         self.load_wave(p)
         self.start_sec=0.
@@ -1512,6 +1776,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._tl_redraw()
         self.status.set("视频已载入")
         self.refresh_preview()
+        return True
 
     def import_txt(self):
         if self.beat_mode:
@@ -1749,7 +2014,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
     def preview_size(self):
         w,h=self.display_size()
         k=min(1,1280/w,1080/h)
-        return max(2,int(w*k)//2*2),max(2,int(h*k)//2*2)
+        return max(1,round(w*k)),max(1,round(h*k))
 
     def _sync_play_btn(self):
         self.btn_playprev.configure(image=self.icons["pause" if self._pv_playing else "play"])
@@ -1804,10 +2069,6 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         if not ffmpeg:
             messagebox.showerror("没 ffmpeg", "找不到 ffmpeg.exe")
             return
-        if _winmm is None:
-            messagebox.showerror("用不了", "拿不到 winmm，播放预览不可用")
-            return
-
         self.preview_stop()
         if self.beat_mode:
             self.beat_end()
@@ -1871,12 +2132,13 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         # 预览期间参数不变时，字幕解析和字体替换只做一次。
         self._prepare_playback(W)
         self._pv_ptr = bisect.bisect_right(self._pv_starts, from_t)
-        fps = max(1.0, self.info["fps"])
+        fps = self.info["fps"]
         self._pv_bytes = W * H * 3
 
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
                "-ss", f"{from_t:.9f}", "-i", v,
-               "-vf", f"fps={fps:g},scale={W}:{H}:flags=fast_bilinear",
+               "-map", "0:V:0", "-an", "-sn", "-dn",
+               "-vf", f"fps={_fps_ratio(fps)},scale={W}:{H}:flags=fast_bilinear,setsar=1",
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         self._pv_proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -1893,16 +2155,48 @@ class App(StudioMixin, EditorMixin, tk.Tk):
 
         # 没有音轨也能预览，只是静音、用系统时钟驱动画面
         self._pv_silent = self.muted
-        if not self.muted and not self.audio_open and not self.open_audio():
+        if not self.muted and not self.open_audio():
             self._pv_silent = True
-            self.log("[提示] 这个视频没有音轨，预览改成静音播放")
+            self.log("[提示] 音频暂不可用，预览改用静音播放")
         if not self._pv_silent:
-            mci(f"seek {ALIAS} to {int(from_t * 1000)}")
-            mci(f"play {ALIAS}")
-            self.btn_play.configure(text="暂停")
+            ms = int(from_t * 1000)
+            if (ms >= self.audio_len or
+                    mci(f"seek {self._audio_alias} to {ms}") != 0 or
+                    mci(f"play {self._audio_alias}") != 0):
+                self._close_audio()
+                self._pv_silent = True
+            else:
+                self.btn_play.configure(text="暂停")
         self.playing = True
-        self._pv_wall = time.monotonic()
+        self._pv_clock_pos = from_t
+        self._pv_clock_wall = time.monotonic()
         self._preview_tick()
+
+    def _preview_position(self):
+        """Use the audio clock while it advances; continue on its timebase
+        after it ends, cannot seek, or stops responding."""
+        now = time.monotonic()
+        if self._pv_silent:
+            return self._pv_clock_pos + now - self._pv_clock_wall
+        mode = mci_query(f"status {self._audio_alias} mode")
+        raw = mci_query(f"status {self._audio_alias} position")
+        try:
+            pos = int(raw)/1000.
+        except (TypeError, ValueError):
+            pos = None
+        if pos is not None and self._pv_clock_pos < pos <= self.audio_len/1000.+.1:
+            self._pv_clock_pos, self._pv_clock_wall = pos, now
+        if (mode == "playing" and pos is not None and
+                pos >= self._pv_t0-.002 and pos < self.audio_len/1000. and
+                now-self._pv_clock_wall < .5):
+            return self._pv_clock_pos
+        # Animate from the last known media position, never from zero or
+        # from the original wall-clock start if audio actually advanced.
+        self._pv_clock_pos += now-self._pv_clock_wall
+        self._pv_clock_wall = now
+        self._pv_silent = True
+        self._close_audio()
+        return self._pv_clock_pos
 
     def preview_stop(self):
         if self._pv_job is not None:
@@ -1912,7 +2206,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         # 先把播放位置记下来，供「继续」使用；画面保留不清空
         if self._pv_playing and self._pv_idx > 0:
             try:
-                fps = max(1.0, self.info["fps"])
+                fps = self.info["fps"]
                 self._pv_paused_at = self._pv_t0 + (self._pv_idx - 1) / fps
             except Exception:
                 pass
@@ -1931,7 +2225,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self._pv_proc = None
         if self.audio_open:
             try:
-                mci(f"stop {ALIAS}")
+                mci(f"stop {self._audio_alias}")
             except Exception:
                 pass
         self.playing = False
@@ -1972,15 +2266,12 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         if proc is None:
             self.preview_stop()
             return
-        fps = max(1.0, self.info["fps"])
+        fps = self.info["fps"]
         W, H = self._pv_size
 
         # 按播放进度决定该显示第几帧，只从队列消费到那一帧，
         # 剩下的留给下次。不能一次性搬空，否则会一口气跑到结尾。
-        if self._pv_silent:
-            pos = self._pv_t0 + (time.monotonic() - self._pv_wall)
-        else:
-            pos = self.audio_pos() / 1000.0
+        pos = self._preview_position()
         if self._loop_range and pos>=self._loop_range[1] and self._pv_idx:
             self.preview_play(repeat=True)
             return
@@ -2207,6 +2498,9 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         self._start_bg()
 
     def destroy(self):
+        if self._pv_playing:
+            self.preview_stop()
+        self._discard_audio()
         # 测试和正常关窗都走这里，让临时解码器退出，不留下子进程。
         self._cancel_bg()
         worker = self._bg_worker
@@ -2358,22 +2652,14 @@ class App(StudioMixin, EditorMixin, tk.Tk):
 
     def _paths_for(self, out_dir, name, formats):
         """按要输出的格式，算出会落到磁盘上的所有路径。"""
-        ps = []
-        if "prores" in formats:
-            ps.append(os.path.join(out_dir, name + "_layer_4444.mov"))
-        if "webm" in formats:
-            ps.append(os.path.join(out_dir, name + "_layer_vp9.webm"))
-        if "preview" in formats:
-            ps.append(os.path.join(out_dir, name + "_preview.mp4"))
-        if "burned_mov" in formats:
-            ps.append(os.path.join(out_dir, name + "_burned.mov"))
-        if "png" in formats:
-            ps.append(os.path.join(out_dir, name + "_png"))
-        return ps
+        return list(_export_paths(out_dir, name, formats).values())
 
-    def _resolve_name(self, out_dir, name, formats):
+    def _resolve_name(self, out_dir, name, formats, video=None):
         """目标已存在同名文件时，让用户选覆盖还是改名。返回最终名字，取消返回 None。"""
-        clash = [p for p in self._paths_for(out_dir, name, formats) if os.path.exists(p)]
+        paths = _export_paths(out_dir, name, formats)
+        self._output_snapshot = _export_snapshot(paths)
+        _check_source_collision(video, paths, self._output_snapshot)
+        clash = [path for key, path in paths.items() if self._output_snapshot[key][0] is not None]
         if not clash:
             return name
 
@@ -2395,7 +2681,11 @@ class App(StudioMixin, EditorMixin, tk.Tk):
         n = 2
         while True:
             cand = f"{name}_{n}"
-            if not any(os.path.exists(p) for p in self._paths_for(out_dir, cand, formats)):
+            paths = _export_paths(out_dir, cand, formats)
+            snapshot = _export_snapshot(paths)
+            if all(stamp is None for stamp, _ in snapshot.values()):
+                _check_source_collision(video, paths, snapshot)
+                self._output_snapshot = snapshot
                 self.log(f"[提示] 改名输出：{cand}")
                 return cand
             n += 1
@@ -2505,7 +2795,11 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             self.log(f"[提示] {len(cut)} 句会显示到片尾之外，结尾那一小段会被切掉（正常，不用管）")
 
         # 同名文件必须先问清楚，不能拿 -y 静默盖掉上一次的成果
-        name = self._resolve_name(out, name, formats)
+        try:
+            name = self._resolve_name(out, name, formats, video=v)
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror("无法安全导出", str(exc))
+            return
         if name is None:
             return
 
@@ -2517,6 +2811,7 @@ class App(StudioMixin, EditorMixin, tk.Tk):
             "out_dir": out, "name": name,
             "font": self.font_path(), "kana": bool(self.kana.get()), "crf": 18,
             "formats": formats,
+            "output_snapshot": self._output_snapshot,
         }
 
         self._running = True

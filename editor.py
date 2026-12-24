@@ -525,7 +525,10 @@ class EditorMixin:
     def project_data(self):
         state = self.snapshot()
         version = "subtitle-studio/2" if "cues" in state or "music" in state else "subtitle-studio/1"
-        return dict(state, format=version, video=self.video.get(),
+        # Keep the saved link even while the media is offline. self.video
+        # remains empty until a real video has been successfully loaded.
+        video = self.video.get() or getattr(self,"_missing_video_path","")
+        return dict(state, format=version, video=video,
                     output={k:getattr(self,k).get() for k in OUTPUT_KEYS})
 
     def save_project(self, save_as=False):
@@ -688,14 +691,19 @@ class EditorMixin:
         self.filter.set("")
         video = data["video"]
         self.cur_idx = 0
-        if video and os.path.isfile(video):
-            self.load_video(video)
-        else:
+        self._missing_video_path = ""
+        exists = bool(video and os.path.isfile(video))
+        missing = not (exists and self.load_video(video))
+        if missing:
+            self._discard_audio()
             self.video.set("")
             self.info = dict(w=1920,h=1080,fps=25.,dur=0.)
-            self.meta_txt.set("素材丢失，请重新选择" if video else "未选视频")
+            self._missing_video_path = video
+            self.meta_txt.set(("素材无法读取，请重新选择" if exists else
+                               "素材丢失，请重新选择") if video else "未选视频")
             if video:
-                self.log("找不到视频 · "+video)
+                self.log(("无法读取视频 · " if exists else "找不到视频 · ")+video)
+            self.update_range_label()
         for k in OUTPUT_KEYS:
             getattr(self,k).set(data["output"][k])
         self.restore(data)
@@ -708,6 +716,8 @@ class EditorMixin:
         self.title(f"{Path(path).stem}  ·  字幕工具" if path else "字幕工具")
         self._undo.clear()
         self._redo.clear()
+        if missing and video:
+            self.status.set("素材暂不可用，原路径已保留；请重新选择视频")
 
     def validate_cue_data(self, data):
         cues = data.get("cues",{})

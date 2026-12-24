@@ -934,7 +934,11 @@ class TimelineMixin(MusicSyncMixin):
             return
         self.preview_stop()
         self._reparse()
-        t=self.playhead
+        # Match the millisecond timestamp that set_line_time/parse_lyrics
+        # will actually persist, including the global offset.
+        offset = self.offset_value()
+        cut = round(self.playhead-offset,3)
+        t = round(cut+offset,3)
         for i,s in enumerate(self.segs):
             if s["_line"]!=self._line or self.offset_error:
                 continue
@@ -953,7 +957,7 @@ class TimelineMixin(MusicSyncMixin):
                 positions=[j for j,ch in enumerate(txt.replace("\\n","  ")) if not ch.isspace()]
                 if len(positions)<2:
                     break
-                delta=round(t-s["t0"],2)
+                delta=round(t-s["t0"],3)
                 count=min(len(positions)-1,1+sum(v<delta for v in beats))
                 k=positions[count]
                 suffix=self.api.RE_BEATS.sub("",r["suffix"])
@@ -969,15 +973,17 @@ class TimelineMixin(MusicSyncMixin):
             item = deepcopy(data.get(str(line),{}))
             right = deepcopy(item)
             right.pop("id",None)
-            if "duration" in item:
-                item["duration"] = round(t-s["t0"],3)
-                right["duration"] = round(s["t0"]+s["dur"]-t,3)
-            if item:
-                data[str(line)] = item
-                data[str(line+1)] = right
+            # Even inferred durations must become explicit on split:
+            # otherwise each half inherits the global overlap/default length.
+            # Use the original (possibly overlapping) end, not the boundary
+            # used above solely to constrain the split position.
+            item["duration"] = round(t-s["t0"],3)
+            right["duration"] = round(s["t0"]+s["dur"]-t,3)
+            data[str(line)] = item
+            data[str(line+1)] = right
             self.set_line_time(line,r["t0"],txt[:k].rstrip(),left_suffix)
             self.lyric.insert(f"{line}.end","\n")
-            self.set_line_time(line+1,round(t-self.offset_value(),3),txt[k:].lstrip(),right_suffix)
+            self.set_line_time(line+1,cut,txt[k:].lstrip(),right_suffix)
             self.finish_cue_timing(data,{line+1},line+1)
             return
         self.status.set("请将播放头放在至少有两个字的本句中间")

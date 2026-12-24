@@ -586,14 +586,14 @@ class StudioMixin(TimelineMixin):
         win.transient(self)
         label(row(win,16,12),"",textvariable=self.meta_txt)
         entry=ttk.Entry(win,width=62)
-        entry.insert(0,self.video.get())
+        entry.insert(0,self.video.get() or getattr(self,"_missing_video_path",""))
         entry.pack(padx=16,fill="x")
         def load():
             import os
             path=entry.get().strip().strip('"')
             if os.path.isfile(path):
-                win.destroy()
-                self.load_video(path)
+                if self.load_video(path):
+                    win.destroy()
             else:
                 self.api.messagebox.showwarning("找不到视频","请检查素材路径",parent=win)
         r=row(win,16,12)
