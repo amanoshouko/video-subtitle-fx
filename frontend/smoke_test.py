@@ -246,6 +246,11 @@ def main():
             S.clean_orphan_temp(root)
             assert not stale.exists() and keep.is_dir()
         print("Real 61-second/610-frame transparent render, decoded exact frame count; orphan cleanup only matches verified dead owner")
+        assert S.ffmpeg_proxy_sync_flags("  -vsync number video sync method")==["-vsync","vfr"]
+        assert S.ffmpeg_proxy_sync_flags("  -fps_mode[:<stream_spec>] set framerate mode")==["-fps_mode","vfr"]
+        assert S.proxy_sync_args(str(S.ROOT/"ffmpeg.exe"))[0] in ("-vsync","-fps_mode")
+        print("Proxy frame synchronization option verified for old and new FFmpeg help formats")
+
 
 
 

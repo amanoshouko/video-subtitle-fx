@@ -279,6 +279,20 @@ def cleanup_proxy(entry):
     if path.parent==root and path.name.startswith("subfx-v07-proxy-"):
         shutil.rmtree(path,ignore_errors=True)
 
+def ffmpeg_proxy_sync_flags(help_text):
+    # New FFmpeg removed the deprecated global -vsync switch.
+    if re.search(r"(?m)^\s*-fps_mode(?:\s|\[)",help_text):
+        return ["-fps_mode","vfr"]
+    if re.search(r"(?m)^\s*-vsync(?:\s|\[)",help_text):
+        return ["-vsync","vfr"]
+    raise RuntimeError("FFmpeg 不支持可变帧率预览选项")
+
+@lru_cache(maxsize=4)
+def proxy_sync_args(ffmpeg):
+    info=subprocess.run([ffmpeg,"-hide_banner","-h","full"],capture_output=True,
+                        text=True,errors="replace",timeout=12,creationflags=G.CREATE_NO_WINDOW)
+    return ffmpeg_proxy_sync_flags(info.stdout+"\n"+info.stderr)
+
 def make_proxy(entry):
     """Local playback proxy for codecs the browser cannot decode; original media remains the export input."""
     import time
@@ -290,7 +304,7 @@ def make_proxy(entry):
         vf=G._square_fit_filter(min(1280,entry["info"]["w"]),min(720,entry["info"]["h"]))+",pad=ceil(iw/2)*2:ceil(ih/2)*2"
         cmd=[ffmpeg,"-nostdin","-hide_banner","-loglevel","error","-i",entry["path"],
              "-map","0:V:0","-map","0:a:0?","-sn","-dn","-vf",vf,"-c:v","libx264",
-             "-preset","ultrafast","-crf","23","-pix_fmt","yuv420p","-vsync","vfr",
+             "-preset","ultrafast","-crf","23","-pix_fmt","yuv420p",*proxy_sync_args(ffmpeg),
              "-c:a","aac","-af","aresample=async=1:first_pts=0","-t",str(entry["info"]["dur"]),
              "-movflags","+faststart","-y",str(target)]
         with tempfile.TemporaryFile() as error_log:
