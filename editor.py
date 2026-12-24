@@ -597,12 +597,18 @@ class EditorMixin:
             self.after(12000,self.recovery_tick)
 
     def recovery_owner_running(self,path):
-        pid = int(path.name.split("-",1)[0])
+        # 只有确认进程不存在才允许恢复或清理。异常文件名不能作为删除依据。
+        owner = path.name.split("-",1)[0]
+        if not (1 <= len(owner) <= 10 and owner.isascii() and owner.isdecimal()) or owner.startswith("0"):
+            return True
+        pid = int(owner)
+        if pid > 0xffffffff:
+            return True
         if os.name=="nt":
             import ctypes
             handle = ctypes.windll.kernel32.OpenProcess(0x1000,False,pid)
             if not handle:
-                return ctypes.windll.kernel32.GetLastError()==5
+                return ctypes.windll.kernel32.GetLastError()!=87  # ERROR_INVALID_PARAMETER：PID 不存在
             try:
                 code = ctypes.c_ulong()
                 return (not ctypes.windll.kernel32.GetExitCodeProcess(handle,ctypes.byref(code))
@@ -613,7 +619,11 @@ class EditorMixin:
             os.kill(pid,0)
         except ProcessLookupError:
             return False
-        except PermissionError:
+        except OverflowError:
+            # Windows DWORD 可超出 POSIX pid_t 的正数范围，不可能是本机进程。
+            return False
+        except OSError:
+            # 无权限或其他探测失败，保留原文件。
             return True
         return True
 

@@ -35,6 +35,8 @@ jobs:
           curl.exe --fail --location --retry 3 --output $archive https://github.com/amanoshouko/video-subtitle-fx/releases/download/v0.1.0/fonts.zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $archive -DestinationPath .
+      - name: Check recovery PID handling and cleanup
+        run: python -m unittest -v test_recovery_pid
       - name: Run self-test
         run: python selftest.py
       - uses: actions/setup-node@v4
