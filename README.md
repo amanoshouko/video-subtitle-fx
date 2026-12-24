@@ -5,6 +5,15 @@
 
 **不烧片** —— 默认只交付透明层，字幕的时机、字号、颜色都还能在剪辑里调。
 
+## v0.7 新工作台
+
+新版采用 Adobe Spectrum 组件，继续使用原来的透明渲染器；保留并扩展工程/TXT、时间轴、真实风格悬停预览、全局/逐句/共享样式、逐字点拍、预设、恢复和全部输出格式。详见 [新版功能与验收矩阵](frontend/README.md)。
+
+- 已下载离线前端附件 frontend-dist.zip：解压到项目根目录，确保 frontend/dist/index.html 存在。双击 frontend/启动字幕工作台.bat，无需 Node.js 运行时或联网（需要完整 Python、FFmpeg、字体与已安装 Edge）。
+- 开发者：在 frontend 中运行 npm ci、npm run build 构建离线前端。回归命令 npm test、npm run test:ui 和 python frontend/smoke_test.py。
+- 保留原版「字幕工具.bat」/gui.py 作为稳定兼容入口。
+
+
 ## 功能
 
 - **5 种动效风格**：`A` 横排淡入 · `B` 斜排滑入 · `C` 粒子聚字 · `D` 手写体（逐笔书写）· `M` 现代排版

@@ -1,0 +1,38 @@
+{
+  "name": "video-subtitle-fx-workbench",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "node model_test.mjs",
+    "test:ui": "node ui_regression.mjs"
+  },
+  "dependencies": {
+    "@spectrum-web-components/accordion": "1.12.6",
+    "@spectrum-web-components/action-button": "1.12.6",
+    "@spectrum-web-components/action-group": "1.12.6",
+    "@spectrum-web-components/button": "1.12.6",
+    "@spectrum-web-components/dialog": "1.12.6",
+    "@spectrum-web-components/field-label": "1.12.6",
+    "@spectrum-web-components/menu": "1.12.6",
+    "@spectrum-web-components/number-field": "1.12.6",
+    "@spectrum-web-components/picker": "1.12.6",
+    "@spectrum-web-components/progress-bar": "1.12.6",
+    "@spectrum-web-components/search": "1.12.6",
+    "@spectrum-web-components/slider": "1.12.6",
+    "@spectrum-web-components/split-view": "1.12.6",
+    "@spectrum-web-components/status-light": "1.12.6",
+    "@spectrum-web-components/switch": "1.12.6",
+    "@spectrum-web-components/tabs": "1.12.6",
+    "@spectrum-web-components/textfield": "1.12.6",
+    "@spectrum-web-components/theme": "1.12.6",
+    "@spectrum-web-components/tooltip": "1.12.6"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1",
+    "typescript": "5.9.3",
+    "vite": "6.4.6"
+  }
+}

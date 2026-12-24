@@ -78,6 +78,14 @@ F:\字幕工具\
 └─ 字幕工具.bat                  用户双击的启动器
 ```
 
+### v0.7 Spectrum 工作台
+
+- 新前端入口是 frontend/启动字幕工作台.bat；旧 gui.py / 字幕工具.bat 保留。仅绑定 127.0.0.1，所有 HTML/JS/CSS、字体样张和媒体都使用本机服务，不依赖 CDN，也不上传用户素材。浏览器不支持的素材由现有 FFmpeg 生成私人临时预览代理，出片始终使用原始已授权素材；失败不能替换现有可用素材。
+- frontend/compat.py 复用原工程 JSON、parse_lyrics、style_bank、验证与真实渲染；src/model.ts 负责纯时间轴运算。不得另写与稳定引擎不同的字幕动画；全局、逐句和共享参数保持正确继承。风格库保留悬停真实动画、离开停止、点击明确确认。
+- 发布前：旧 selftest.py 359 项必须通过；前端 npm test、npm run build、npm run test:ui 与 frontend/smoke_test.py 必须通过。真实浏览器回归隔离预设、恢复、视频、结果，不访问用户个人工程；默认 ProRes 4444 真 alpha、取消与覆盖安全、异常暂存清理仍为硬要求。
+- 开发构建使用锁定 npm 依赖；正式运行不需 Node/npm。frontend/generate_notices.py 生成完整运行依赖许可；frontend/build_release.py 打包 frontend/dist 为独立离线 frontend-dist.zip。正式 Release 仍保留字体包与原许可附件。不要提交 node_modules、dist、临时视频、恢复文件或私有预设。
+- 迁移目标是有用功能完整、体验更好，不盲目守旧。状态与真实回归说明见 frontend/README.md。
+
 ### 2026-12-16 风格库与同字体排版
 
 用户以日系手写为主，也需要适配其他视频的排印效果。Ctrl+G 风格库提供日记、夏日、情绪三种手写和电影、极简、设计排版、动态文字、氛围、常规字幕六种排印。新工程默认 D，96px 行书、自然运笔、清墨、1.8 秒入场。保留 A/B/C 渲染函数和旧工程兼容，主界面不再提供风格下拉。旧标记仍优先于全局设定。不要自动重写原始工程。

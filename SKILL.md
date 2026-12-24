@@ -90,6 +90,8 @@ $env:PATH="C:\Windows\System32;C:\Windows"      # 剥成干净环境
 **运行包**：Pillow、numpy、fontTools、pykakasi（楷音转假名用，它又拖 jaconv 和 deprecated）。
 以前 `安装.bat` 只装前两个，漏了 pykakasi 会让缺字转假名静默失效——已改。
 
+v0.7 前端发行附加要求：在 frontend 执行 npm ci、npm test、npm run build、npm run test:ui；再运行 frontend/smoke_test.py 及原 selftest.py。frontend-dist.zip 由 build_release.py 打包，解压到项目根目录，运行 frontend/启动字幕工作台.bat；旧 gui.py 仍可直接启动。默认真 alpha 的引擎不变，原工程 JSON 兼容。用 generate_notices.py 产生完整依赖许可文本并随离线前端分发，不把 node_modules 或测试素材进 git。
+
 打包时的硬要求：
 
 - **ffmpeg.exe 必须用带 libx264 的完整构建**（UVR 目录那份，66 MB）。

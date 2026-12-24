@@ -11,7 +11,7 @@ permissions:
 jobs:
   selftest:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
     steps:
@@ -37,3 +37,43 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath .
       - name: Run self-test
         run: python selftest.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install pinned frontend development dependencies
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Generate third-party notices and build offline frontend
+        run: |
+          python frontend/generate_notices.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- frontend/public/THIRD_PARTY_NOTICES.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Location frontend
+          npm.cmd test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run real frontend engine and export tests
+        run: python frontend/smoke_test.py
+      - name: Install test browser
+        working-directory: frontend
+        run: npx playwright install chromium
+      - name: Run actual browser workbench regression
+        working-directory: frontend
+        env:
+          SUBFX_BROWSER_CHANNEL: bundled
+        run: npm run test:ui
+      - name: Package offline frontend
+        run: |
+          python frontend/build_release.py --out "$env:RUNNER_TEMP\frontend-dist.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: ${{ runner.temp }}/frontend-dist.zip
+          if-no-files-found: error
