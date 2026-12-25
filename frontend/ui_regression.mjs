@@ -53,6 +53,24 @@ function mkfixture(){
     ffmpeg(['-i',path.join(dir,'fixture.mp4'),'-t','5','-vf','scale=320:180,setsar=2/1','-c:v','prores_ks','-profile:v','2','-c:a','pcm_s16le',path.join(dir,'fixture-prores.mov')]);
 }
 
+const launch = channel => chromium.launch({headless:true, ...(process.env.SUBFX_CHROMIUM
+    ? {executablePath:process.env.SUBFX_CHROMIUM} : channel==='bundled' ? {} : {channel})});
+
+async function acceptDecisions(page, dialogs) {
+    await page.exposeFunction('decisionOpened', async message => {
+        dialogs.push(message);
+        const dialog=page.locator('dialog.decision[open]');
+        if(await dialog.locator('input').isVisible())
+            await dialog.locator('input').fill(message.includes('新名称')?'回归预设更名':message.includes('添加字幕')?'新测试字幕':'回归段落');
+        await dialog.locator('button[type=submit]').click();
+    });
+    await page.addInitScript(()=>{
+        new MutationObserver(records => {
+            for(const {target} of records)
+                if(target.matches('dialog.decision[open]')) window.decisionOpened(target.querySelector('h2').textContent);
+        }).observe(document,{subtree:true,attributes:true,attributeFilter:['open']});
+    });
+}
 const execute=async (page) => {
     const assert = (ok, msg) => { if (!ok) throw Error(msg); };
     assert(path.basename(dir).startsWith('subfx-v07-ui-'), 'Test directory must be isolated: '+dir);
@@ -65,8 +83,13 @@ const execute=async (page) => {
     const choose = (name, mods=[]) => page.locator('#cue-list .cue').filter({hasText:name}).first().click({modifiers:mods});
     const op = async (name) => {await click('timeline-menu');await page.locator('#operation-dialog').getByRole('button',{name,exact:true}).click();};
     const value = (id) => page.locator('#'+id).evaluate(e=>String(e.value));
-    const fill = async (id, val) => { const field=page.locator('#'+id);await field.fill(String(val));await field.press('Tab');};
-    const selectCard = async (name, scope='cue') => { await click('gallery-open');await page.locator('#gallery-scope').selectOption(scope);await page.locator('.gallery-card').filter({hasText:name}).first().click();await click('gallery-apply');await wait('status','已套用'); };
+    const fill = async (id, val) => { const field=page.locator('#'+id+' input');await field.fill(String(val));await field.press('Tab');};
+    const pick = async (id, option) => {
+        await click(id);
+        await page.locator('#'+id+' sp-menu-item[value="'+option+'"]').click();
+        await page.waitForFunction(([id,v])=>{const field=document.getElementById(id);return !field.open&&field.value===v},[id,option]);
+    };
+    const selectCard = async (name, scope='cue') => { await click('gallery-open');await pick('gallery-scope',scope);await page.locator('.gallery-card').filter({hasText:name}).first().click();await click('gallery-apply');await wait('status','已套用'); };
     const saved = async () => {
         const pending=page.waitForEvent('download',{timeout:20000});const req=page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/api/project/save'));const response=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/api/project/save'))
         await click('save-project');const [dl,request,res]=await Promise.all([pending,req,response]);
@@ -74,10 +97,10 @@ const execute=async (page) => {
         await wait('save-state','已保存');return {file:await res.json(),state:request.postDataJSON().project};
     };
     const open = async (data) => { const pending=page.waitForEvent('filechooser',{timeout:10000});await click('open-project');const fc=await pending;await fc.setFiles(data);await wait('status','已打开'); };
-    const openDetails = async (group) => {const d=page.locator('details[data-group="'+group+'"]');if ((await d.getAttribute('open'))===null)await d.locator('summary').click();};
+    const openDetails = async (group) => {const d=page.locator('sp-accordion-item[data-group="'+group+'"]');if ((await d.getAttribute('open'))===null)await d.locator('button#header').click();};
     const ruler = async (t, total) => {const box=await page.locator('#ruler').boundingBox();await page.mouse.click(box.x+box.width*t/total,box.y+box.height/2);};
     const dialogs=[];
-    page.on('dialog', async d=>{try{dialogs.push(d.message());if(d.type()==='prompt')await d.accept(d.message().includes('新名称')?'回归预设更名':d.message().includes('添加字幕')?'新测试字幕':'回归段落');else await d.accept();}catch{}});
+    await acceptDecisions(page,dialogs);
     page.on('pageerror', e=>errors.push(String(e)));
     await page.addInitScript(()=>{Object.defineProperty(window,'showOpenFilePicker',{value:undefined,configurable:true});Object.defineProperty(window,'showSaveFilePicker',{value:undefined,configurable:true});});
     await page.reload();await wait('status','本地引擎已连接');
@@ -87,7 +110,19 @@ const execute=async (page) => {
     await click('gallery-open');
     const card=page.locator('.gallery-card').filter({hasText:'氛围'}).first();await card.hover();
     await page.waitForFunction(()=>[...document.querySelectorAll('.gallery-card')].some(x=>x.textContent.includes('氛围')&&x.classList.contains('animating')));
-    await page.waitForTimeout(500);await card.click();await click('gallery-apply');await wait('status','已套用');
+    assert(await page.locator('.gallery-card').count()===12,'All style cards');
+    await page.waitForFunction(()=>document.querySelector('.gallery-card.animating img')?.src.startsWith('blob:'));
+    const firstFrame=await card.locator('img').getAttribute('src');
+    await page.waitForFunction(src=>document.querySelector('.gallery-card.animating img')?.src!==src,firstFrame);
+    await page.locator('#gallery-selected').hover();
+    assert(await page.locator('.gallery-card.animating').count()===0,'Hover exit stops preview');
+    await card.focus();
+    await page.waitForFunction(()=>document.querySelector('.gallery-card.animating img')?.src.startsWith('blob:'));
+    await page.keyboard.press('Tab');
+    assert(!(await card.evaluate(e=>e.classList.contains('animating'))),'Blur stops previous preview');
+    await card.click();
+    assert(await page.locator('#gallery-dialog').isVisible() && await page.locator('#current-style').textContent()!=='氛围','Selection waits for confirmation');
+    await click('gallery-apply');await wait('status','已套用');
     assert(await page.locator('#current-style').textContent()==='氛围','Gallery applied confirmed card');
     assert(new Set(galleryCalls).size>=2,'Real gallery hover requested multiple frames');
     await click('undo');assert(await page.locator('#current-style').textContent()==='夏日','Gallery undo');
@@ -105,7 +140,28 @@ const execute=async (page) => {
     await click('scope-global');await fill('param-size',110);await wait('status','工程默认');
     s=await saved();assert(s.state.cues[0].size===110&&s.state.cues[1].size===110,'Global inheritance both rows');
     await click('scope-cue');await choose('さくら');await choose('あした',['Control']);await openDetails('字体与字形');
-    const fontWeight=page.locator('#param-thickness');await fontWeight.selectOption('粗');await wait('status','已修改');s=await saved();
+    const group=page.locator('sp-accordion-item[data-group="字体与字形"]');
+    await group.locator('button#header').click();
+    await group.locator('.advanced-grid').waitFor({state:'hidden'});
+    await openDetails('字体与字形');
+    await click('param-font_label');
+    await page.locator('#param-font_label sp-menu-item').first().waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>document.activeElement.id==='param-font_label' && !document.activeElement.open);
+    await page.locator('#param-font_label').evaluate(e=>e.updateComplete);
+    await page.locator('#param-font_label sp-menu-item').first().waitFor({state:'hidden'});
+    await page.locator('#param-thickness').focus();
+    await page.keyboard.press('Enter');
+    await page.locator('#param-thickness sp-menu-item').first().waitFor();
+    await page.locator('#param-thickness').evaluate(e=>e.updateComplete);
+    try { await page.waitForFunction(()=>document.activeElement.tagName==='SP-MENU-ITEM' && document.querySelector('#param-thickness').contains(document.activeElement),null,{polling:100,timeout:10000}); }
+    catch(e){ console.error('Picker keyboard focus diagnostic',await page.evaluate(()=>{const p=document.querySelector('#param-thickness'), chain=[];let active=document.activeElement;while(active){chain.push([active.tagName,active.id]);active=active.shadowRoot?.activeElement}return{open:p.open,active:chain,menuFocus:p.optionsMenu?.matches(':focus-within'),options:[...p.querySelectorAll('sp-menu-item')].map(i=>[i.value,i.selected,i.tabIndex,i.matches(':focus-within')])}}));throw e }
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(()=>!document.querySelector('#param-thickness').open);
+    await page.waitForFunction(()=>document.activeElement.id==='param-thickness');
+    assert(await value('param-thickness')==='很细','Keyboard picker value after rerender');
+    await pick('param-thickness','粗');await wait('status','已修改');s=await saved();
     assert(s.state.cues[0].settings.thickness==='粗'&&s.state.cues[1].settings.thickness==='粗','Bulk style change');
     await choose('あした',['Control']);assert((await page.locator('#selected-label').textContent()).includes('第 01'),'Ctrl deselect keeps remaining primary');
     await click('scope-verse');await fill('param-size',121);await wait('status','已修改共享主歌');
@@ -129,7 +185,7 @@ const execute=async (page) => {
     assert(s.state.cues.find(c=>c.text==='さくら').end<b.end-.05,'Right edge trim');
     await choose('さくら');await click('locate-cue');const oldCount=await count();await click('split');await wait('status','已分割');assert(await count()===oldCount+1,'Split adds cue');let splitSaved=await saved();assert(splitSaved.state.cues[0].text+splitSaved.state.cues[1].text==='さくら','Split divides original text, not duplicate');assert((await page.locator('#selected-label').textContent()).includes('第 02'),'New split selected');
     await click('undo');assert(await count()===oldCount,'Undo split');await click('redo');assert(await count()===oldCount+1,'Redo split');await click('undo');
-    await ruler(14,16);await click('add-cue');assert(await count()===oldCount+1,'Insert at playhead');assert((await page.locator('#selected-label').textContent()).includes('第 05'),'Insert selects new cue');await click('delete-cue');assert(await count()===oldCount,'Delete new cue');
+    await ruler(14,16);await click('add-cue');await wait('status','已新增字幕');assert(await count()===oldCount+1,'Insert at playhead');assert((await page.locator('#selected-label').textContent()).includes('第 05'),'Insert selects new cue');await click('delete-cue');assert(await count()===oldCount,'Delete new cue');
     await choose('さくら');await choose('あした',['Control']);await op('从选中句设置');assert(await page.locator('.work-range').count()===1,'Range created');
     await op('复制工作区间');await ruler(14,16);await op('粘贴到播放头 Ctrl+V');await wait('status','越界|已有字幕');assert(await count()===oldCount,'Out of media range paste refused');
     await ruler(12.1,16);await op('设入点 I');await ruler(15.7,16);await op('设出点 O');await op('拉伸粘贴到区间');await wait('status','已粘贴');assert(await count()===oldCount+2,'Stretched interval paste in free range');
@@ -154,23 +210,23 @@ const execute=async (page) => {
     log('Actual video-clock Live per-character and per-row tapping, Backspace recovery');
 
     // Preset UI using isolated server PRESET_PATH.
-    await choose('さくら');await op('我的预设');await page.locator('#preset-name').fill('回归预设');await click('preset-save');await wait('preset-info','已保存');assert(await page.locator('#preset-list').getByText('回归预设',{exact:true}).count()===1,'Preset saved in UI');
+    await choose('さくら');await op('我的预设');await page.locator('#preset-name input').fill('回归预设');await click('preset-save');await wait('preset-info','已保存');assert(await page.locator('#preset-list').getByText('回归预设',{exact:true}).count()===1,'Preset saved in UI');
     await page.locator('.preset-row').filter({hasText:'回归预设'}).getByRole('button',{name:'重命名'}).click();await wait('preset-list','回归预设更名');
     await page.locator('.preset-row').filter({hasText:'回归预设更名'}).getByRole('button',{name:'部分'}).click();await page.locator('#parts-fields input').first().uncheck();await click('parts-apply');await wait('status','已选择性粘贴');
     await op('我的预设');await page.locator('.preset-row').filter({hasText:'回归预设更名'}).getByRole('button',{name:'删除'}).click();await wait('preset-list','暂无');await click('preset-close');
     log('Real personal preset save, rename, selective paste and delete on isolated preset file');
-    await click('scope-global');const originalGlobal=await value('param-size');await op('我的预设');await page.locator('#preset-name').fill('全局回归');await click('preset-save');await wait('preset-info','已保存');await click('preset-close');
-    await click('scope-global');await fill('param-size',Number(originalGlobal)+1);await op('我的预设');await page.locator('#preset-scope').selectOption('global');await page.locator('.preset-row').filter({hasText:'全局回归'}).getByRole('button',{name:'套用',exact:true}).click();await wait('status','已套用工程样式预设');assert(await value('param-size')===originalGlobal,'Global personal preset restores engineering defaults');
+    await click('scope-global');const originalGlobal=await value('param-size');await op('我的预设');await page.locator('#preset-name input').fill('全局回归');await click('preset-save');await wait('preset-info','已保存');await click('preset-close');
+    await click('scope-global');await fill('param-size',Number(originalGlobal)+1);await op('我的预设');await pick('preset-scope','global');await page.locator('.preset-row').filter({hasText:'全局回归'}).getByRole('button',{name:'套用',exact:true}).click();await wait('status','已套用工程样式预设');assert(await value('param-size')===originalGlobal,'Global personal preset restores engineering defaults');
     await op('我的预设');await page.locator('.preset-row').filter({hasText:'全局回归'}).getByRole('button',{name:'删除'}).click();await wait('preset-list','暂无');await click('preset-close');await click('scope-cue');log('Actual global preset save, restore, delete');
     // Actual export from UI; short transparent render with downloaded file.
-    await page.keyboard.press('Control+e');await page.locator('#export-dialog').waitFor({state:'visible'});await page.locator('#export-start').fill('0');await page.locator('#export-end').fill('1');
+    await page.keyboard.press('Control+e');await page.locator('#export-dialog').waitFor({state:'visible'});assert((await page.locator('#export').textContent()).trim()==='导出','Neutral export entry');assert(await page.locator('#fmt-prores').isChecked()&&!await page.locator('#fmt-preview').isChecked()&&!await page.locator('#fmt-burned').isChecked(),'Alpha default, no source compositing');await fill('export-start',0);await fill('export-end',1);assert(await value('export-end')==='1','Export range entered');
     await click('preflight');await wait('inspection-info','项问题|未发现');await click('inspection-close');
     await click('export-go');await page.waitForFunction(()=>document.querySelector('#export-message').textContent.includes('导出已完成')||document.querySelector('#export-message').textContent.includes('失败'),null,{timeout:45000});
     assert((await page.locator('#export-message').textContent()).includes('导出已完成'),'UI ProRes export completed');
     const download=page.waitForEvent('download',{timeout:20000});await click('export-download');const artifact=await download;await artifact.saveAs(dir+'/ui-alpha.mov');
     assert((await fs.stat(path.join(dir,'ui-alpha.mov'))).size>1000,'Actual MOV downloaded');
     log('UI preflight, transparent ProRes export and real download');
-    await wait('export-message','已发送成片下载');await click('export-cancel');
+    await wait('export-message','已发送导出文件下载');await click('export-cancel');
 
     await fs.writeFile(dir+'/input.txt','[00:00.2] 一行\n[00:02.4] 二行\n未定时测试','utf8');
     await click('import-txt');const pendingTxt=page.waitForEvent('filechooser');await click('txt-choose');await (await pendingTxt).setFiles(dir+'/input.txt');await wait('status','已导入');
@@ -194,15 +250,15 @@ const execute=async (page) => {
 };
 
 async function restoredWorkflow(url,channel){
-    const b=await chromium.launch({headless:true,...(channel==='bundled'?{}:{channel})});
+    const b=await launch(channel);
     try{
         const p=await b.newPage({acceptDownloads:true,viewport:{width:1440,height:900}}),dialogs=[];
-        p.on('dialog',async d=>{dialogs.push(d.message());try{await d.accept()}catch{}});
+        await acceptDecisions(p,dialogs);
         await p.addInitScript(()=>{Object.defineProperty(window,'showSaveFilePicker',{value:undefined,configurable:true});});
         await p.goto(url);
         await p.waitForFunction(()=>document.querySelector('#project-name').textContent.includes('已恢复'),null,{timeout:20000});
         await p.locator('#scope-global').click();
-        if(await p.locator('#param-size').inputValue()!=='123'||!dialogs.some(d=>d.includes('恢复快照')))throw Error('Recovery not restored');
+        if(await p.locator('#param-size').evaluate(e=>e.value)!==123||!dialogs.some(d=>d.includes('恢复快照')))throw Error('Recovery not restored');
         const response=p.waitForResponse(r=>r.url().endsWith('/api/project/save')&&r.request().method()==='POST'),download=p.waitForEvent('download');
         await p.locator('#save-project').click();
         const body=await(await response).json();
@@ -214,7 +270,7 @@ async function restoredWorkflow(url,channel){
 try{
     mkfixture();
     const url=await startServer(), channel=process.env.SUBFX_BROWSER_CHANNEL||'chrome';
-    browser=await chromium.launch({headless:true,...(channel==='bundled'?{}:{channel})});
+    browser=await launch(channel);
     const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true});
     await page.goto(url);
     const result=await execute(page);

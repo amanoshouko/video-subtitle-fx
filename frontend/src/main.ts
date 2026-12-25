@@ -15,7 +15,10 @@ import '@spectrum-web-components/status-light/sp-status-light.js';
 import '@spectrum-web-components/textfield/sp-textfield.js';
 import '@spectrum-web-components/field-label/sp-field-label.js';
 import '@spectrum-web-components/tooltip/sp-tooltip.js';
+import '@spectrum-web-components/picker/sp-picker.js';
+import '@spectrum-web-components/menu/sp-menu-item.js';
 import './style.css';
+import { ask, confirmAction, installHints } from './workbench';
 import { type Settings, type Field, type Cue, type Project, type Style, type Init, clone, clamp, formatTime as fmt, timecode as tc, movementBounds, trimBounds, trimAt, snapInterval, splitCue, pasteAt } from './model';
 import { api } from './api';
 type Control = HTMLElement & {
@@ -27,7 +30,7 @@ type Control = HTMLElement & {
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const ctl = (id: string) => el<Control>(id);
 const text = (id: string, v: string) => el(id).textContent = v;
-const status = (s: string) => text('status', s);
+const status = (s: string) => { text('status', s); el('status').toggleAttribute('data-error', /失败|错误|无法|异常/.test(s)); };
 const click = (id: string, fn: () => void) => el(id).addEventListener('click', fn);
 const listen = (id: string, event: string, fn: (e: Event) => void) => el(id).addEventListener(event, fn);
 let project: Project;
@@ -169,6 +172,7 @@ function renderList() {
         card.append(idx, main);
         list.append(card);
     }
+    if (!list.childElementCount) list.textContent = q ? '没有匹配的字幕' : '导入 TXT 或点击 ＋ 添加字幕';
     text('cue-count', project.cues.length + ' 句' + (project.untimed ? ' · ' + project.untimed + ' 待点拍' : ''));
     setDisabled('tap-mode', !project.untimed && !tapping);
 }
@@ -303,7 +307,7 @@ function renderTimeline() {
             label.textContent = m.label;
             tick.append(label);
             tick.addEventListener('click', e => { e.stopPropagation(); setTime(m.time); });
-            tick.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); const name = prompt('重命名段落（留空删除）', m.label); if (name === null)
+            tick.addEventListener('contextmenu', async e => { e.preventDefault(); e.stopPropagation(); const name = await ask('重命名段落（留空删除）', m.label); if (name === null)
                 return; change(() => { if (name.trim())
                 m.label = name.trim().slice(0, 48);
             else
@@ -364,7 +368,7 @@ async function pump() {
             overlay.src = url;
             if (prev)
                 URL.revokeObjectURL(prev);
-            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7 工作台');
+            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.1 工作台');
             updateMonitorEdit();
         }
     }
@@ -378,7 +382,7 @@ async function pump() {
     }
 }
 function setTime(t: number) { now = clamp(t, 0, project.duration); if (mediaURL && Number.isFinite(video.duration))video.currentTime=Math.min(now,video.duration);if(proxyPending||proxyFailed)void requestStill(); updatePlayhead(); requestRender(); }
-function togglePlay() { if(!playing&&(proxyPending||proxyFailed)){status(proxyPending?'兼容预览代理正在生成，可继续静帧编辑':'此素材代理生成失败，请更换可预览格式');return}playing = !playing; updateMonitorEdit(); ctl('play').selected = playing; el('play').textContent = playing ? 'Ⅱ' : '▶'; if (playing) {
+function togglePlay() { if(!playing&&(proxyPending||proxyFailed)){status(proxyPending?'兼容预览代理正在生成，可继续静帧编辑':'此素材代理生成失败，请更换可预览格式');return}playing = !playing; updateMonitorEdit(); ctl('play').selected = playing; el('play-icon').textContent = playing ? 'Ⅱ' : '▶'; if (playing) {
     if (now >= project.duration - .01)
         setTime(0);
     if (mediaURL)
@@ -470,7 +474,7 @@ function startStyle(s: Style, card: HTMLElement) {
     };
     void run();
 }
-function chooseStyle(name: string) { gallerySelected = name; text('gallery-selected', '已选择：' + name + ' · 确认套用范围'); setDisabled('gallery-apply', !chosen() && el<HTMLSelectElement>('gallery-scope').value !== 'global'); for (const card of el('gallery-grid').querySelectorAll<HTMLElement>('.gallery-card')) {
+function chooseStyle(name: string) { gallerySelected = name; text('gallery-selected', '已选择：' + name + ' · 确认套用范围'); setDisabled('gallery-apply', !chosen() && ctl('gallery-scope').value !== 'global'); for (const card of el('gallery-grid').querySelectorAll<HTMLElement>('.gallery-card')) {
     card.classList.toggle('selected', card.dataset.style === name);
     card.setAttribute('aria-pressed', String(card.dataset.style === name));
 } }
@@ -478,6 +482,8 @@ function renderGallery() {
     stopStyle();
     const grid = el('gallery-grid');
     grid.replaceChildren();
+    for (const item of el('category').querySelectorAll<Control>('sp-action-button'))
+        item.selected = item.dataset.category === category;
     const q = String(ctl('style-search').value || '').toLowerCase();
     for (const s of styles) {
         if (category !== '全部' && s.category !== category)
@@ -515,10 +521,11 @@ function renderGallery() {
         card.addEventListener('click', () => chooseStyle(s.name));
         grid.append(card);
     }
+    if (!grid.childElementCount) grid.textContent = '没有匹配的风格，请更换分类或关键词。';
 }
 const dialog = el<HTMLDialogElement>('gallery-dialog');
 function showGallery() { if (playing)
-    togglePlay(); gallerySelected = ''; el<HTMLSelectElement>('gallery-scope').value = globalScope ? 'global' : 'cue'; category = '全部'; setControl('style-search', ''); text('gallery-selected', '尚未选择'); setDisabled('gallery-apply', true); renderGallery(); dialog.showModal(); }
+    togglePlay(); gallerySelected = ''; ctl('gallery-scope').value = globalScope ? 'global' : 'cue'; category = '全部'; setControl('style-search', ''); text('gallery-selected', '尚未选择'); setDisabled('gallery-apply', true); renderGallery(); dialog.showModal(); }
 function closeGallery() { stopStyle(); dialog.close(); }
 function download(blob: Blob, filename: string) { const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 2000); }
 function snapPosition(candidate: number, dur: number, id: string, lo: number, hi: number, width: number): [number, number | null] {
@@ -559,7 +566,11 @@ function setCueField(c: Cue, key: string, value: any, inherit = false) { c.setti
 const basics: Field[] = [['size', '字号', 'number', 8, 400, 1], ['pos_x', '水平位置', 'number', 0, 1, .01], ['pos_y', '垂直位置', 'number', 0, 1, .01], ['opacity', '不透明度 %', 'number', 0, 100, 1], ['ink', '主色', 'color'], ['kana', '缺字转假名', 'bool']];
 function renderAdvanced() {
     const c = chosen(), area = el('advanced-fields');
-    const open = new Set([...area.querySelectorAll<HTMLDetailsElement>('details[open]')].map(d => d.dataset.group));
+    const previous = new Map([...area.querySelectorAll('sp-accordion-item')].map(item => [item.dataset.group, item.open]));
+    const active = document.activeElement;
+    const focused = active && area.contains(active) ? (active.closest('sp-picker') ?? active).id : '';
+    const scroll = area.parentElement!;
+    const top = scroll.scrollTop;
     area.replaceChildren();
     el('quick-fields').hidden = globalScope || !!sharedScope;
     el('cue-kana-note').hidden = globalScope || !!sharedScope;
@@ -567,6 +578,7 @@ function renderAdvanced() {
     el('scope-global').classList.toggle('scope-active', globalScope);
     el('scope-verse').classList.toggle('scope-active', sharedScope === '主歌');
     el('scope-chorus').classList.toggle('scope-active', sharedScope === '副歌');
+    for (const tab of document.querySelectorAll('.scope-tabs button')) tab.setAttribute('aria-pressed', String(tab.classList.contains('scope-active')));
     text('scope-badge', sharedScope ? '共享' + sharedScope : globalScope ? '工程默认' : '独立样式');
     text('scope-note', sharedScope ? '共享'+sharedScope+' · 引用该共享样式的句子随之变化' : globalScope ? '工程默认 · 继承参数随之变化' : '本句 · 非全局修改');
     const state = sharedScope ? (project.profiles?.[sharedScope] || styleDefaults['盗作 Live · ' + sharedScope]) : globalScope ? (project.globalSettings || defaults) : (c ? mergedSettings(c) : null);
@@ -583,15 +595,13 @@ function renderAdvanced() {
                 Field[]
             ]] : []), ...schema];
     for (const [group, fields] of groups) {
-        const detail = document.createElement('details');
+        const detail = document.createElement('sp-accordion-item');
         detail.className = 'advanced-group';
         detail.dataset.group = group;
-        detail.open = open.has(group) || group === '工程基础';
-        const summary = document.createElement('summary');
-        summary.textContent = group + ' · ' + fields.length + ' 项';
+        detail.open = previous.get(group) ?? (group === '工程基础');
         const grid = document.createElement('div');
         grid.className = 'advanced-grid';
-        detail.append(summary, grid);
+        detail.append(grid);
         for (const [key, label, type, ...rest] of fields) {
             if (['hold_time', 'cursor_width', 'blink_hz'].includes(key) && state.motion !== '打字')
                 continue;
@@ -599,15 +609,19 @@ function renderAdvanced() {
                 continue;
             if (['hand_style', 'natural', 'cross_join', 'write_on'].includes(key) && state.style !== 'D')
                 continue;
-            const caption = document.createElement('label');
-            caption.textContent = label;
-            caption.htmlFor = 'param-' + key;
-            let input: HTMLInputElement | HTMLSelectElement;
+            const caption = document.createElement('div');
+            caption.className = 'field-caption';
+            const title = document.createElement('sp-field-label');
+            title.textContent = label;
+            title.setAttribute('for', 'param-' + key);
+            caption.append(title);
+            let input: HTMLInputElement | HTMLElementTagNameMap['sp-picker' | 'sp-number-field' | 'sp-switch' | 'sp-textfield'];
             if (type === 'select') {
-                const sel = document.createElement('select');
+                const sel = document.createElement('sp-picker');
+                sel.label = label;
                 const options = key === 'motion' && state.style === 'D' ? rest[0].filter((v: string) => v !== '打字' && v !== '大字') : key === 'out_motion' ? rest[0].filter((v: string) => state.motion === '大字' ? v === '切出' : state.motion === '打字' || v !== '退格') : rest[0];
                 for (const option of options) {
-                    const node = document.createElement('option');
+                    const node = document.createElement('sp-menu-item');
                     node.value = String(option);
                     node.textContent = String(option);
                     sel.append(node);
@@ -615,34 +629,42 @@ function renderAdvanced() {
                 input = sel;
                 input.value = String(state[key] ?? '');
             }
-            else {
-                const node = document.createElement('input');
-                node.type = type === 'number' ? 'number' : type === 'bool' ? 'checkbox' : type === 'color' || type === 'hex' ? 'color' : 'text';
-                if (type === 'number') {
-                    node.min = String(rest[0]);
-                    node.max = String(key === 'size' && state.motion === '大字' ? 90 : rest[1]);
-                    node.step = String(rest[2]);
-                    node.value = String(state[key] ?? rest[0]);
-                }
-                else if (type === 'bool')
-                    node.checked = Boolean(state[key]);
-                else
-                    node.value = type === 'color' ? hex(state[key] || [255, 255, 255]) : String(state[key] ?? '');
-                input = node;
+            else if (type === 'number') {
+                const field = document.createElement('sp-number-field');
+                field.min = Number(rest[0]);
+                field.max = key === 'size' && state.motion === '大字' ? 90 : Number(rest[1]);
+                field.step = Number(rest[2]);
+                field.value = Number(state[key] ?? rest[0]);
+                field.setAttribute('hide-stepper', '');
+                input = field;
             }
+            else if (type === 'bool') {
+                const toggle = document.createElement('sp-switch');
+                toggle.checked = Boolean(state[key]);
+                input = toggle;
+            }
+            else if (type === 'color' || type === 'hex') {
+                const color = document.createElement('input');
+                color.type = 'color';
+                color.value = type === 'color' ? hex(state[key] || [255, 255, 255]) : String(state[key] ?? '');
+                input = color;
+            }
+            else {
+                input = document.createElement('sp-textfield');
+                input.value = String(state[key] ?? '');
+            }
+            input.setAttribute('aria-label', label);
             input.id = 'param-' + key;
             if (sharedScope && ['offset', 'overlap', 'lead'].includes(key))
                 input.disabled = true;
             input.addEventListener('change', () => {
-                let val: any = input.value;
+                let val: any = 'value' in input ? input.value : input.checked;
                 if (type === 'number') {
                     const n = Number(val);
                     if (!Number.isFinite(n))
                         return;
                     val = String(clamp(n, Number(rest[0]), key === 'size' && state.motion === '大字' ? 90 : Number(rest[1])));
                 }
-                else if (type === 'bool')
-                    val = (input as HTMLInputElement).checked;
                 else if (type === 'color')
                     val = rgb(val);
                 if (sharedScope) {
@@ -671,12 +693,19 @@ function renderAdvanced() {
                 else if (c)
                     change(() => { for (const row of targets())
                         setCueField(row, key, val); }, '已修改 ' + label);
+                // The picker may have released focus before its change event.
+                if (type === 'select' || type === 'bool') requestAnimationFrame(() => {
+                    if (document.activeElement === document.body)
+                        document.getElementById(input.id)?.focus({preventScroll:true});
+                });
             });
             if (!globalScope && !sharedScope && c) {
                 const reset = document.createElement('button');
                 reset.className = 'param-reset';
                 reset.textContent = '↺';
-                reset.title = '恢复工程或共享默认参数';
+                reset.title = '恢复默认 · ' + label;
+                reset.id = 'reset-' + key;
+                reset.setAttribute('aria-label', reset.title);
                 reset.addEventListener('click', () => { change(() => { for (const row of targets()) {
                     const inherited = row.sharedSection ? project.profiles?.[row.sharedSection] || styleDefaults['盗作 Live · ' + row.sharedSection] : project.globalSettings || defaults;
                     if (key in inherited) {
@@ -689,7 +718,13 @@ function renderAdvanced() {
                 } }, '已恢复默认 ' + label); });
                 caption.append(reset);
             }
-            grid.append(caption, input);
+            grid.append(caption);
+            if (input instanceof HTMLInputElement && input.type === 'color') {
+                const row = document.createElement('div');
+                row.className = 'color-row';
+                row.append(input, input.value.toUpperCase());
+                grid.append(row);
+            } else grid.append(input);
             if (key === 'font_label') {
                 const img = document.createElement('img');
                 img.className = 'font-sample';
@@ -699,11 +734,19 @@ function renderAdvanced() {
                 grid.append(img);
             }
         }
+        const count = grid.querySelectorAll('.field-caption').length;
+        if (!count) continue;
+        detail.label = group + ' · ' + count;
         area.append(detail);
     }
+    requestAnimationFrame(() => {
+        scroll.scrollTop = top;
+        if (focused && document.activeElement === document.body)
+            document.getElementById(focused)?.focus({ preventScroll: true });
+    });
 }
 function renderProjectName(name: string) { text('project-name', name); text('save-state', projectDirty ? '未保存' : '已打开'); }
-function checkReplace() { return !projectDirty || window.confirm('当前工程尚未保存。仍要打开其他工程吗？'); }
+async function checkReplace() { return !projectDirty || await confirmAction('当前工程尚未保存。仍要打开其他工程吗？'); }
 function installProject(p: Project, name: string, handle: any) {
     if (playing)
         togglePlay();
@@ -758,7 +801,7 @@ async function openFile(f: File, handle: any) { try {
 catch (e) {
     status('工程未打开：' + String(e));
 } }
-async function openNative() { if (!checkReplace())
+async function openNative() { if (!await checkReplace())
     return; try {
     const pick = (window as any).showOpenFilePicker;
     if (pick) {
@@ -822,7 +865,7 @@ async function importText() {
         let raw = '';
         for (let i = 0; i < bytes.length; i += 16384)
             raw += String.fromCharCode(...bytes.subarray(i, i + 16384));
-        const p: Project = await api('/api/txt', { data: btoa(raw), auto: el<HTMLInputElement>('auto-txt').checked, interval: Number(el<HTMLInputElement>('txt-interval').value), base: project.globalSettings || defaults });
+        const p: Project = await api('/api/txt', { data: btoa(raw), auto: el<HTMLInputElement>('auto-txt').checked, interval: Number(el<HTMLElementTagNameMap['sp-number-field']>('txt-interval').value), base: project.globalSettings || defaults });
         if (playing)
             togglePlay();
         change(() => { p.width = project.width; p.height = project.height; p.fps = project.fps; p.duration = Math.max(p.duration, mediaURL ? project.duration : 0); p.videoPath = project.videoPath || ''; if (p.native && project.native) {
@@ -883,7 +926,7 @@ async function selectMedia(relink = false) {
         if(mediaURL.startsWith('blob:'))URL.revokeObjectURL(mediaURL);
         mediaToken=info.token;mediaDuration=info.dur;mediaURL='/api/media/file?token='+encodeURIComponent(mediaToken);
         const token=mediaToken;video.onerror=()=>void ensureProxy(token);video.onloadedmetadata=()=>{if(token===mediaToken&&!video.videoWidth)void ensureProxy(token)};video.src=mediaURL;video.hidden=false;video.load();
-        video.muted=true;ctl('mute').selected=true;text('mute','静音');
+        video.muted=true;ctl('mute').selected=true;text('mute-label','静音');
         project.width=info.w;project.height=info.h;project.fps=info.fps;project.duration=Math.max(info.dur,...project.cues.map(c=>c.end));project.videoPath=info.path;now=0;
         stateVersion++;markDirty();renderAll();status('已关联 '+info.name+' · '+info.fps.toFixed(3)+' fps · 原路径随工程保存');
         text('media-track-label',info.name);void loadWave(info.token);
@@ -895,8 +938,8 @@ function showExport() { if (playing)
     togglePlay(); const d = el<HTMLDialogElement>('export-dialog'); if (exportId) {
     d.showModal();
     return;
-} const opts = project.native?.output; el<HTMLInputElement>('export-name').value = opts?.name || 'subs'; for (const key of ['prores', 'webm', 'png', 'preview', 'burned'])
-    el<HTMLInputElement>('fmt-' + key).checked = opts ? Boolean(opts['fmt_' + key]) : key === 'prores'; el<HTMLInputElement>('export-start').value = '0'; el<HTMLInputElement>('export-end').value = String(mediaDuration || project.duration); text('output-path', outputToken ? outputPath : outputPath ? '旧目录：' + outputPath + '（请重新选择）' : '默认下载保存');setDisabled('output-open',!outputToken); text('export-message', '等待开始'); el<HTMLProgressElement>('export-progress').value = 0; d.showModal(); }
+} const opts = project.native?.output; el<HTMLElementTagNameMap['sp-textfield']>('export-name').value = opts?.name || 'subs'; for (const key of ['prores', 'webm', 'png', 'preview', 'burned'])
+    el<HTMLInputElement>('fmt-' + key).checked = opts ? Boolean(opts['fmt_' + key]) : key === 'prores'; el<HTMLElementTagNameMap['sp-number-field']>('export-start').value = 0; el<HTMLElementTagNameMap['sp-number-field']>('export-end').value = mediaDuration || project.duration; text('output-path', outputToken ? outputPath : outputPath ? '旧目录：' + outputPath + '（请重新选择）' : '默认下载保存');setDisabled('output-open',!outputToken); text('export-message', '等待开始'); el<HTMLProgressElement>('export-progress').value = 0; d.showModal(); }
 async function startExport() {
     if (exportBusy || exportReady)
         return;
@@ -904,10 +947,10 @@ async function startExport() {
     for (const key of ['prores', 'webm', 'png', 'preview', 'burned'])
         if (el<HTMLInputElement>('fmt-' + key).checked)
             formats.push(key === 'burned' ? 'burned_mov' : key);
-    if (project.untimed && !confirm('还有 ' + project.untimed + ' 行没有时间，不会参与导出。仍要继续吗？'))
+    if (project.untimed && !await confirmAction('还有 ' + project.untimed + ' 行没有时间，不会参与导出。仍要继续吗？'))
         return;
-    const end = Number(el<HTMLInputElement>('export-end').value), start = Number(el<HTMLInputElement>('export-start').value), name = el<HTMLInputElement>('export-name').value;
-    if (project.cues.some(c => c.start >= end || c.end <= start) && !confirm('部分字幕在导出区间外，继续吗？'))
+    const end = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-end').value), start = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-start').value), name = el<HTMLElementTagNameMap['sp-textfield']>('export-name').value;
+    if (project.cues.some(c => c.start >= end || c.end <= start) && !await confirmAction('部分字幕在导出区间外，继续吗？'))
         return;
     exportBusy = true;
     setDisabled('export-go', true);
@@ -918,7 +961,7 @@ async function startExport() {
         let planToken = '';
         if (outputToken) {
             const plan = await api('/api/output/plan', { token: outputToken, name, formats });
-            if (plan.existing.length && !confirm('确认覆盖以下同名成果？\n' + plan.existing.join('\n'))) {
+            if (plan.existing.length && !await confirmAction('确认覆盖以下同名成果？\n' + plan.existing.join('\n'))) {
                 exportBusy = false;
                 setDisabled('export-go', false);
                 text('export-cancel', '关闭');
@@ -929,7 +972,7 @@ async function startExport() {
         }
         const issues = await api('/api/preflight', { project, start, end, sample: false });
         const serious = issues.filter((i: any) => i.kind !== '时间范围');
-        if (serious.length && !confirm('出片检查发现 ' + serious.length + ' 项问题：\n' + serious.slice(0, 5).map((i: any) => i.kind + '：' + i.message).join('\n') + '\n仍要继续？')) {
+        if (serious.length && !await confirmAction('出片检查发现 ' + serious.length + ' 项问题：\n' + serious.slice(0, 5).map((i: any) => i.kind + '：' + i.message).join('\n') + '\n仍要继续？')) {
             exportBusy = false;
             setDisabled('export-go', false);
             text('export-cancel', '关闭');
@@ -970,17 +1013,17 @@ async function pollExport() {
             text('export-message', '导出已完成，请点击下载；多格式/PNG 将打包 ZIP');
             el<HTMLProgressElement>('export-progress').value = 100;
             el('export-download').hidden = false;
-            text('export-cancel', '放弃成片');
+            text('export-cancel', '放弃导出文件');
             status('真实导出已完成，等待保存');
             return;
         }
         if (j.status === 'saved') {
             text('export-message', '已写入 ' + (j.outputs || []).join('；'));
-            status('成片已安全保存到指定目录');
+            status('导出文件已安全保存到指定目录');
         }
         else if (j.status === 'downloaded') {
-            text('export-message', '已发送成片下载');
-            status('成片已下载');
+            text('export-message', '已发送导出文件下载');
+            status('导出文件已下载');
         }
         else {
             text('export-message', j.status === 'cancelled' ? '已取消' : '导出失败：' + (j.error || j.status));
@@ -998,9 +1041,9 @@ async function pollExport() {
     }
 }
 function downloadExport() { if (!exportId || !exportReady)
-    return; const a = document.createElement('a'); a.href = '/api/export/download?id=' + exportId; a.download = ''; a.click(); text('export-message', '正在保存成片…'); exportTimer = window.setTimeout(pollExport, 800); }
+    return; const a = document.createElement('a'); a.href = '/api/export/download?id=' + exportId; a.download = ''; a.click(); text('export-message', '正在保存导出文件…'); exportTimer = window.setTimeout(pollExport, 800); }
 async function closeExport() { if (exportBusy || exportReady) {
-    if (!confirm(exportBusy ? '确认取消当前导出？' : '确认放弃已经完成的成片？'))
+    if (!await confirmAction(exportBusy ? '确认取消当前导出？' : '确认放弃已经导出的文件？'))
         return;
     await api('/api/export/cancel', { id: exportId });
     void pollExport();
@@ -1078,14 +1121,14 @@ function rangeDrag(e: PointerEvent) { if (e.button !== 0 || (e.target as HTMLEle
     if (values[1] > values[0])
         change(() => music().range = values, '已设置工作区间');
 } }; window.addEventListener('pointerup', up, { once: true }); }
-function addMarker() { const name = prompt('段落标记名称', '副歌'); if (!name?.trim())
+async function addMarker() { const name = await ask('段落标记名称', '副歌'); if (!name?.trim())
     return; change(() => { const m = music(); const t = frameTime(now); m.markers = m.markers.filter((v: any) => v.time !== t); m.markers.push({ time: t, label: name.trim().slice(0, 48) }); m.markers.sort((a: any, b: any) => a.time - b.time); }, '已添加段落标记'); }
 function copySelection(range: boolean) { const r = project.native?.music?.range; if (range && !(r?.every((v: any) => typeof v === 'number')))
     return status('请先设置工作区间'); const rows = range && r?.every((v: any) => typeof v === 'number') ? project.cues.filter(c => c.start >= r[0] && c.end <= r[1]) : targets(); if (!rows.length) {
     status('没有可复制字幕');
     return;
 } copiedSegment = { cues: rows.map(c=>({...clone(c),settings:mergedSettings(c),inherits:[],sharedInherits:[],sharedSection:null})), start: range ? r[0] : Math.min(...rows.map(c => c.start)), end: range ? r[1] : Math.max(...rows.map(c => c.end)) }; status('已复制 ' + rows.length + ' 句，保留相对间距和拍点'); }
-function pasteSelection(fit:boolean) {
+async function pasteSelection(fit:boolean) {
     const source=copiedSegment;if(!source)return status('请先复制字幕');
     const r=project.native?.music?.range, at=fit?r?.[0]:now,ratio=fit?(r?.[1]-r?.[0])/(source.end-source.start):1;
     if(!Number.isFinite(at)||!Number.isFinite(ratio)||ratio<=0||at<Math.max(0,Number(project.globalSettings?.offset||0)))return status('当前位置无法粘贴字幕');
@@ -1093,7 +1136,7 @@ function pasteSelection(fit:boolean) {
     try {rows=pasteAt(source.cues,source.start,at,ratio,()=>crypto.randomUUID());} catch(e){return status(String(e))}
     const end=Math.max(...rows.map(c=>c.end));
     if((mediaDuration&&end>mediaDuration+.001)||project.cues.some(v=>v.start<end-.0005&&v.end>at+.0005))return status('粘贴范围越界或已有字幕，请移到空档');
-    if(fit&&!confirm('将 '+rows.length+' 句按 '+ratio.toFixed(2)+' 倍拉伸到目标区间？'))return;
+    if(fit&&!await confirmAction('将 '+rows.length+' 句按 '+ratio.toFixed(2)+' 倍拉伸到目标区间？'))return;
     change(()=>{project.cues.push(...rows);project.cues.sort((a,b)=>a.start-b.start);project.duration=Math.max(project.duration,end);selectedIds=new Set(rows.map(c=>c.id));selectedId=rows[0].id},'已粘贴字幕');
 }
 function reuseChorus(stylesOnly:boolean) {
@@ -1166,7 +1209,7 @@ catch (e) {
 } }
 async function applyRaw() { try {
     const result = await api('/api/project/raw', { project, lyrics: el<HTMLTextAreaElement>('raw-text').value });
-    if (result.unmatched && !confirm('有 ' + result.unmatched + ' 条原逐句设置无法明确匹配，继续应用？可撤销。'))
+    if (result.unmatched && !await confirmAction('有 ' + result.unmatched + ' 条原逐句设置无法明确匹配，继续应用？可撤销。'))
         return;
     change(() => { project = result; selectedId = result.cues[0]?.id || ''; selectedIds = new Set([selectedId]); }, '已应用原文');
     el<HTMLDialogElement>('raw-dialog').close();
@@ -1190,17 +1233,17 @@ function showOperations() {
         small.textContent = note;
         box.append(small);
     } area.append(box); }
-    group('工程', [['关联原素材', () => { if (project.videoPath && confirm('关联工程记录的原视频：\n' + project.videoPath + '？'))
+    group('工程', [['关联原素材', async () => { if (project.videoPath && await confirmAction('关联工程记录的原视频：\n' + project.videoPath + '？'))
                 void selectMedia(true);
             else if (!project.videoPath)
-                void selectMedia(); }], ['新建工程', () => { if (checkReplace()) {
+                void selectMedia(); }], ['新建工程', async () => { if (await checkReplace()) {
                 const p: Project = { width: 1920, height: 1080, fps: 25, duration: 8, cues: [], globalSettings: clone(defaults) };
                 installProject(p, '未命名工程', null);
                 markDirty();
             } }], ['另存为', () => void saveNative(true)], ['原文编辑', () => void showRaw()], ['所有功能与快捷键', showHelp], ['我的预设', () => void showPresets()]]);
     group('段落与工作区间', [['添加段落 M', addMarker], ['设入点 I', () => setRange(0)], ['设出点 O', () => setRange(1)], ['从选中句设置', () => { const rows = targets(); if (rows.length)
                 change(() => music().range = [Math.min(...rows.map(c => c.start)), Math.max(...rows.map(c => c.end))], '选区已设为工作区间'); }], ['循环区间', () => { regionLoop = !regionLoop; status(regionLoop ? '循环区间开启' : '循环区间关闭'); }], ['清除区间', () => change(() => music().range = [null, null], '已清除区间')], ['导出区间', () => { const r = project.native?.music?.range; if (!r || r[0] == null || r[1] == null)
-                return status('请先设置区间'); showExport(); el<HTMLInputElement>('export-start').value = r[0]; el<HTMLInputElement>('export-end').value = r[1]; }]], '拖时间尺也可以设置工作区间；点击标记跳转，右键重命名/删除。');
+                return status('请先设置区间'); showExport(); el<HTMLElementTagNameMap['sp-number-field']>('export-start').value = r[0]; el<HTMLElementTagNameMap['sp-number-field']>('export-end').value = r[1]; }]], '拖时间尺也可以设置工作区间；点击标记跳转，右键重命名/删除。');
     group('字幕与副歌复用', [['复制所选 Ctrl+C', () => copySelection(false)], ['复制工作区间', () => copySelection(true)], ['粘贴到播放头 Ctrl+V', () => pasteSelection(false)], ['拉伸粘贴到区间', () => pasteSelection(true)], ['复用整段样式', () => reuseChorus(true)], ['复用相对时间', () => reuseChorus(false)], ['逐字点拍本句', startCharTap], ['向前一位', () => reorderSelection(-1)], ['向后一位', () => reorderSelection(1)]]);
     group('样式复用', [['复制本句样式', () => { const c = chosen(); if (c) {
                 copiedStyle = mergedSettings(c);
@@ -1235,7 +1278,7 @@ async function showPresets() { try {
     presets = await r.json();
     if (!r.ok)
         throw Error((presets as any).error);
-    renderPresets();el<HTMLSelectElement>('preset-scope').value=globalScope?'global':'cue';
+    renderPresets();ctl('preset-scope').value=globalScope?'global':'cue';
     el<HTMLDialogElement>('preset-dialog').showModal();
 }
 catch (e) {
@@ -1247,8 +1290,8 @@ function renderPresets() { const box = el('preset-list'); box.replaceChildren();
     const title = document.createElement('b');
     title.textContent = name;
     row.append(title);
-    for (const [label, fn] of [['套用', () => { applyPreset(state, name,el<HTMLSelectElement>('preset-scope').value==='global'); el<HTMLDialogElement>('preset-dialog').close(); }], ['部分', () => { copiedStyle = state; el<HTMLDialogElement>('preset-dialog').close(); showParts(); }], ['重命名', () => { const n = prompt('新名称', name); if (n?.trim() && n !== name)
-                void editPreset({ op: 'rename', name, target: n }); }], ['删除', () => { if (confirm('确认删除预设「' + name + '」？已有工程样式不受影响。'))
+    for (const [label, fn] of [['套用', () => { applyPreset(state, name,ctl('preset-scope').value==='global'); el<HTMLDialogElement>('preset-dialog').close(); }], ['部分', () => { copiedStyle = state; el<HTMLDialogElement>('preset-dialog').close(); showParts(); }], ['重命名', async () => { const n = await ask('新名称', name); if (n?.trim() && n !== name)
+                void editPreset({ op: 'rename', name, target: n }); }], ['删除', async () => { if (await confirmAction('确认删除预设「' + name + '」？已有工程样式不受影响。'))
                 void editPreset({ op: 'delete', name }); }]] as [
         string,
         () => void
@@ -1281,8 +1324,8 @@ async function editPreset(data: any) { try {
 catch (e) {
     text('preset-info', String(e));
 } }
-async function savePreset() { const name = el<HTMLInputElement>('preset-name').value.trim(); const state = globalScope ? {...project.globalSettings,live_profiles:clone(project.profiles||{})} : chosen() ? mergedSettings(chosen()!) : project.globalSettings; if (!name || !state)
-    return; text('preset-info', '保存中'); const overwrite = !!presets[name]; if (overwrite && !confirm('明确覆盖同名预设「' + name + '」？'))
+async function savePreset() { const name = el<HTMLElementTagNameMap['sp-textfield']>('preset-name').value.trim(); const state = globalScope ? {...project.globalSettings,live_profiles:clone(project.profiles||{})} : chosen() ? mergedSettings(chosen()!) : project.globalSettings; if (!name || !state)
+    return; text('preset-info', '保存中'); const overwrite = !!presets[name]; if (overwrite && !await confirmAction('明确覆盖同名预设「' + name + '」？'))
     return; await editPreset({ op: 'save', name, preset: state, overwrite }); }
 function applyPreset(state:Settings,name:string,global=false) {
     if(global){change(()=>{
@@ -1321,7 +1364,7 @@ function showParts() { const box = el('parts-fields'); box.replaceChildren(); fo
 async function pasteParts() { const source = copiedStyle, rows = targets(); if (!source || !rows.length)
     return; const groups = [...el('parts-fields').querySelectorAll<HTMLInputElement>('input:checked')].map(c => c.value); try {
     const results = await api('/api/style/parts', { source, targets: rows.map(mergedSettings), groups });
-    if (!confirm('将更新 ' + rows.length + ' 句，' + results.filter((v: any) => v.skipped.length).length + ' 句有不适用字段，确认？'))
+    if (!await confirmAction('将更新 ' + rows.length + ' 句，' + results.filter((v: any) => v.skipped.length).length + ' 句有不适用字段，确认？'))
         return;
     change(() => { rows.forEach((row, i) => Object.entries(results[i].fields).forEach(([k, v]) => setCueField(row, k, v))); }, '已选择性粘贴样式');
     el<HTMLDialogElement>('parts-dialog').close();
@@ -1365,9 +1408,9 @@ function monitorDrag(e: PointerEvent) {
 }
 function focusTimeline(){const ruler=el('ruler');ruler.tabIndex=0;ruler.focus({preventScroll:true})}
 function exitTap(){tapping=false;charTapping=false;charFirst=null;ctl('tap-mode').selected=false;if(playing)togglePlay();renderList();status('已退出点拍')}
-function startCharTap() { const c = chosen(); if (!c)
+async function startCharTap() { const c = chosen(); if (!c)
     return; if (mergedSettings(c).motion !== '大字')
-    return status('请先套用 Live 副歌大字动效'); if (!confirm('从当前句开始逐字打点？将替换该句既有拍点，可撤销。'))
+    return status('请先套用 Live 副歌大字动效'); if (!await confirmAction('从当前句开始逐字打点？将替换该句既有拍点，可撤销。'))
     return; change(() => { c.beats = []; setCueField(c, 'cut_mode', '逐字打点'); }, '逐字点拍：空格记录每个字，Esc 退出'); charTapping = true; charFirst = null; focusTimeline(); setTime(c.start); if (mediaURL && !playing)
     togglePlay(); }
 function tapCharacter() { if(mediaURL&&(video.seeking||video.readyState<2||proxyPending))return status('素材定位中，等待播放后再点拍');const c = chosen(); if (!c)
@@ -1392,7 +1435,7 @@ catch (e) {
     text('export-message', String(e));
 } }
 async function inspectOutput(sample: boolean) { const box = el('inspection-list'); box.replaceChildren(); text('inspection-info', '检查中…'); el<HTMLDialogElement>('inspection-dialog').showModal(); try {
-    const start = Number(el<HTMLInputElement>('export-start').value), end = Number(el<HTMLInputElement>('export-end').value);
+    const start = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-start').value), end = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-end').value);
     const issues = await api('/api/preflight', { project, start, end, sample });
     text('inspection-info', issues.length + ' 项问题');
     if (!issues.length)
@@ -1443,12 +1486,12 @@ async function offerRecovery() { try {
     if (!response.ok || !candidates.length || projectDirty)
         return;
     const item = candidates[0];
-    if (confirm('发现未保存的恢复快照「' + item.name + '」。现在恢复？')) {
+    if (await confirmAction('发现未保存的恢复快照「' + item.name + '」。现在恢复？')) {
         const p = await api('/api/recovery/restore', { id: item.id });
         installProject(p, item.name + ' · 已恢复', null);
         markDirty();
     }
-    else if (confirm('是否丢弃该恢复快照？取消将保留到下次。'))
+    else if (await confirmAction('是否丢弃该恢复快照？取消将保留到下次。'))
         await api('/api/recovery/restore', { id: item.id, discard: true });
 }
 catch (e) {
@@ -1484,6 +1527,9 @@ function showHelp() { const box = el('operation-content'); if (!el<HTMLDialogEle
     el<HTMLDialogElement>('operation-dialog').showModal(); box.replaceChildren(); const pre = document.createElement('div'); pre.style.whiteSpace = 'pre-line'; pre.textContent = 'Ctrl+O 打开工程 · Ctrl+S 保存 · Ctrl+Shift+S 另存为\nCtrl+Z / Ctrl+Y 撤销/重做 · Ctrl+G 风格库 · Ctrl+E 导出 · F5 播放 · F11 专注预览\nCtrl/Shift 点击或时间轴空白拖动框选 · Ctrl+A 全选\nCtrl+C / Ctrl+V 复制/粘贴字幕 · Space 播放/暂停/点拍\nI/O 设置工作区间，M 添加段落 · Esc 结束点拍\n点拍时 Backspace 可撤销最近一次；字幕边缘拖动修剪，中部拖动平移。\n导入 TXT/LRC 后可保留原时间，或为没有时间的行按间隔生成初始时间。\n默认交付真实 ProRes 4444 透明字幕，可选 PNG、VP9、带底片预览。\n工程样式、共享主副歌、本句参数互相区分，原版 JSON 兼容。'; box.append(pre); }
 function clickFocus(){const view=el('monitor').closest('.viewer')!;view.classList.toggle('focus-monitor');requestAnimationFrame(sizeStage)}
 function bind() {
+    installHints();
+    click('project-menu', showOperations);
+
     click('raw-editor', () => void showRaw());
     click('raw-cancel', () => el<HTMLDialogElement>('raw-dialog').close());
     click('raw-apply', () => void applyRaw());
@@ -1500,8 +1546,8 @@ function bind() {
         setTime(Math.min(c.end - .001, c.start + Math.min(.6, (c.end - c.start) / 2))); });
     click('focus-monitor',clickFocus);
     el('monitor-edit').addEventListener('pointerdown', monitorDrag);
-    el('monitor-edit').addEventListener('dblclick', () => { const c = chosen(); if (c) {
-        const value = prompt('修改字幕文字', c.text);
+    el('monitor-edit').addEventListener('dblclick', async () => { const c = chosen(); if (c) {
+        const value = await ask('修改字幕文字', c.text);
         if (value !== null)
             change(() => c.text = value);
     } });
@@ -1512,10 +1558,10 @@ function bind() {
     dialog.addEventListener('cancel', stopStyle);
     dialog.addEventListener('close', stopStyle);
     click('gallery-apply', () => { if (gallerySelected) {
-        applyCard(gallerySelected, el<HTMLSelectElement>('gallery-scope').value === 'global');
+        applyCard(gallerySelected, ctl('gallery-scope').value === 'global');
         closeGallery();
     } });
-    listen('gallery-scope', 'change', () => setDisabled('gallery-apply', !gallerySelected || (!chosen() && el<HTMLSelectElement>('gallery-scope').value !== 'global')));
+    listen('gallery-scope', 'change', () => setDisabled('gallery-apply', !gallerySelected || (!chosen() && ctl('gallery-scope').value !== 'global')));
     el('category').addEventListener('click', e => { const target = (e.target as HTMLElement).closest('[data-category]') as HTMLElement | null; if (target) {
         category = target.dataset.category || '全部';
         for (const item of el('category').querySelectorAll<Control>('sp-action-button'))
@@ -1563,14 +1609,14 @@ function bind() {
     listen('cue-track', 'click', e => { if (e.target === el('cue-track'))
         seekFromEvent(e as MouseEvent); });
     listen('zoom', 'change', () => { zoom = Number(ctl('zoom').value) || 1; renderTimeline(); });
-    click('add-cue',()=>{
+    click('add-cue',async ()=>{
         if(tapping||charTapping)return status('请先结束点拍');
         const frame=1/Math.max(1,project.fps),start=Math.round(now*1000)/1000,limit=mediaDuration||project.duration;
         if(start<Math.max(0,Number(project.globalSettings?.offset||0))||start+frame>limit)return status('当前位置不足一帧，或整体偏移使起点为负');
         const ordered=[...project.cues].sort((a,b)=>a.start-b.start),upcoming=ordered.find(c=>c.start>=start),previous=ordered.filter(c=>c.start<start).at(-1);
         if(upcoming&&upcoming.start-start<frame)return status('当前位置与已有字幕起点过近');
         if(previous&&((previous.beats||[]).some(v=>previous.start+v+frame>start)||start-previous.start<frame))return status('请在最后一个拍点后或至少一帧后添加');
-        const value=prompt('添加字幕 · '+fmt(start)+(previous&&previous.end>start?'，上一句将在此结束':''));
+        const value=await ask('添加字幕 · '+fmt(start)+(previous&&previous.end>start?'，上一句将在此结束':''));
         if(!value?.trim())return;
         const st=project.globalSettings||defaults,c:Cue={id:crypto.randomUUID(),start,end:Math.min(limit,start+2.8,upcoming?.start??Infinity),text:value.trim(),card:st.collection||'手写',size:Number(st.size||96),x:Number(st.pos_x||.5),y:Number(st.pos_y||.83),opacity:Number(st.opacity||94),settings:clone(st),inherits:Object.keys(st),kana:st.kana??true};
         change(()=>{if(previous&&previous.end>start)previous.end=start;const index=upcoming?project.cues.indexOf(upcoming):project.cues.length;project.cues.splice(index,0,c);selectedId=c.id;selectedIds=new Set([c.id])},'已新增字幕');
@@ -1588,7 +1634,7 @@ function bind() {
     click('reset-cue', () => { const c = chosen(); if (c)
         change(() => { c.x = .5; c.y = .75; c.size = 76; c.opacity = 94; c.settings = clone(styleDefaults[c.card] || defaults); c.inherits = []; delete c.color; }, '已重设本句属性'); });
     click('open-media', () => void selectMedia());
-    click('mute', () => { video.muted = !video.muted; ctl('mute').selected = video.muted; text('mute', video.muted ? '静音' : '声音'); });
+    click('mute', () => { video.muted = !video.muted; ctl('mute').selected = video.muted; text('mute-label', video.muted ? '静音' : '声音'); });
     click('save-project', () => void saveNative());
     click('open-project', () => void openNative());
     click('import-txt', () => el<HTMLDialogElement>('txt-dialog').showModal());
@@ -1619,6 +1665,7 @@ function bind() {
     el<HTMLDialogElement>('export-dialog').addEventListener('cancel', e => { e.preventDefault(); void closeExport(); });
     const tapKeys=new Set<string>();
     document.addEventListener('keydown', e=>{
+        if(document.querySelector('dialog[open]') || (e.target as Element).closest('.inspector')) return;
         if(!(tapping||charTapping)||!['Space','Backspace','Escape'].includes(e.code))return;
         e.preventDefault();e.stopImmediatePropagation();tapKeys.add(e.code);
         if(e.repeat)return;
@@ -1627,7 +1674,7 @@ function bind() {
         else exitTap();
     },true);
     document.addEventListener('keyup',e=>{if(tapKeys.delete(e.code)){e.preventDefault();e.stopImmediatePropagation()}},true);
-    document.addEventListener('keydown', e => { const t = e.composedPath()[0] as HTMLElement; if (document.querySelector('dialog[open]')) return; if ((t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.isContentEditable) && !(e.ctrlKey && ['s','o','g','e'].includes(e.key.toLowerCase())))
+    document.addEventListener('keydown', e => { const t = e.composedPath()[0] as HTMLElement; if (document.querySelector('dialog[open]')) return; if (e.defaultPrevented || ((e.target as Element).closest('.inspector') && !e.ctrlKey)) return; if ((t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.isContentEditable) && !(e.ctrlKey && ['s','o','g','e'].includes(e.key.toLowerCase())))
         return; if (e.ctrlKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void saveNative(e.shiftKey);
