@@ -368,7 +368,7 @@ async function pump() {
             overlay.src = url;
             if (prev)
                 URL.revokeObjectURL(prev);
-            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.1 工作台');
+            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.2 工作台');
             updateMonitorEdit();
         }
     }
