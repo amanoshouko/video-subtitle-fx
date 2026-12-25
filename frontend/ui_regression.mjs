@@ -144,18 +144,35 @@ const execute=async (page) => {
     await group.locator('button#header').click();
     await group.locator('.advanced-grid').waitFor({state:'hidden'});
     await openDetails('字体与字形');
-    await click('param-font_label');
-    await page.locator('#param-font_label sp-menu-item').first().waitFor();
-    await page.keyboard.press('Escape');
-    await page.waitForFunction(()=>document.activeElement.id==='param-font_label' && !document.activeElement.open);
-    await page.locator('#param-font_label').evaluate(e=>e.updateComplete);
-    await page.locator('#param-font_label sp-menu-item').first().waitFor({state:'hidden'});
-    await page.locator('#param-thickness').focus();
-    await page.keyboard.press('Enter');
-    await page.locator('#param-thickness sp-menu-item').first().waitFor();
-    await page.locator('#param-thickness').evaluate(e=>e.updateComplete);
-    try { await page.waitForFunction(()=>document.activeElement.tagName==='SP-MENU-ITEM' && document.querySelector('#param-thickness').contains(document.activeElement),null,{polling:100,timeout:10000}); }
-    catch(e){ console.error('Picker keyboard focus diagnostic',await page.evaluate(()=>{const p=document.querySelector('#param-thickness'), chain=[];let active=document.activeElement;while(active){chain.push([active.tagName,active.id]);active=active.shadowRoot?.activeElement}return{open:p.open,active:chain,menuFocus:p.optionsMenu?.matches(':focus-within'),options:[...p.querySelectorAll('sp-menu-item')].map(i=>[i.value,i.selected,i.tabIndex,i.matches(':focus-within')])}}));throw e }
+    // Reproduce focus-induced ancestor scrolling under CI-like CPU pressure.
+    const pickerCDP=await page.context().newCDPSession(page);
+    await pickerCDP.send('Emulation.setCPUThrottlingRate',{rate:4});
+    try {
+        for(const [index,key] of ['Enter','Space','ArrowDown','ArrowUp','Enter'].entries()){
+            if(index){
+                await click('scope-global');await click('scope-cue');await openDetails('字体与字形');
+            }
+            await click('param-font_label');
+            await page.locator('#param-font_label sp-menu-item').first().waitFor();
+            await page.keyboard.press('Escape');
+            await page.waitForFunction(()=>document.activeElement.id==='param-font_label' && !document.activeElement.open);
+            await page.locator('#param-font_label').evaluate(e=>e.updateComplete);
+            await page.locator('#param-font_label sp-menu-item').first().waitFor({state:'hidden'});
+            if(index===1){
+                // Real Tab traversal, not just programmatic focus.
+                for(let n=0;n<5 && await page.evaluate(()=>document.activeElement.id)!=='param-thickness';n++)
+                    await page.keyboard.press('Tab');
+                assert(await page.evaluate(()=>document.activeElement.id)==='param-thickness','Tab reaches next picker');
+            }else await page.locator('#param-thickness').focus();
+            await page.keyboard.press(key);
+            await page.waitForFunction(()=>{const p=document.querySelector('#param-thickness');return p.open && document.activeElement.tagName==='SP-MENU-ITEM' && p.contains(document.activeElement)},null,{polling:100,timeout:10000});
+            if(index!==4){
+                await page.keyboard.press('Escape');
+                await page.waitForFunction(()=>document.activeElement.id==='param-thickness' && !document.activeElement.open);
+                await page.locator('#param-thickness sp-menu-item').first().waitFor({state:'hidden'});
+            }
+        }
+    } finally {await pickerCDP.send('Emulation.setCPUThrottlingRate',{rate:1});await pickerCDP.detach();}
     await page.keyboard.press('Home');
     await page.keyboard.press('Enter');
     await page.waitForFunction(()=>!document.querySelector('#param-thickness').open);

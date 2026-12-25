@@ -18,7 +18,7 @@ import '@spectrum-web-components/tooltip/sp-tooltip.js';
 import '@spectrum-web-components/picker/sp-picker.js';
 import '@spectrum-web-components/menu/sp-menu-item.js';
 import './style.css';
-import { ask, confirmAction, installHints } from './workbench';
+import { ask, confirmAction, installHints, installPickerKeyboard } from './workbench';
 import { type Settings, type Field, type Cue, type Project, type Style, type Init, clone, clamp, formatTime as fmt, timecode as tc, movementBounds, trimBounds, trimAt, snapInterval, splitCue, pasteAt } from './model';
 import { api } from './api';
 type Control = HTMLElement & {
@@ -618,6 +618,7 @@ function renderAdvanced() {
             let input: HTMLInputElement | HTMLElementTagNameMap['sp-picker' | 'sp-number-field' | 'sp-switch' | 'sp-textfield'];
             if (type === 'select') {
                 const sel = document.createElement('sp-picker');
+                installPickerKeyboard(sel);
                 sel.label = label;
                 const options = key === 'motion' && state.style === 'D' ? rest[0].filter((v: string) => v !== '打字' && v !== '大字') : key === 'out_motion' ? rest[0].filter((v: string) => state.motion === '大字' ? v === '切出' : state.motion === '打字' || v !== '退格') : rest[0];
                 for (const option of options) {

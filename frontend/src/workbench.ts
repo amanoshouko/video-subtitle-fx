@@ -44,3 +44,43 @@ export function installHints() {
         control.append(tip);
     }
 }
+
+
+/**
+ * Spectrum closes auto overlays on ancestor scroll. Focusing a picker with
+ * Tab (or programmatically) can queue an inspector scroll until the next
+ * paint. Open from the keyboard only after that pending layout has settled;
+ * mouse activation and the menu's own keyboard navigation stay native.
+ */
+export function installPickerKeyboard(picker: HTMLElementTagNameMap['sp-picker']) {
+    let pending = 0;
+    const cancel = () => { if (pending) cancelAnimationFrame(pending); pending = 0; };
+    picker.addEventListener('focusout', cancel);
+    picker.addEventListener('pointerdown', cancel, true);
+    picker.addEventListener('keydown', event => {
+        if (event.key === 'Escape' || event.key === 'Tab') { cancel(); return; }
+        if (picker.open || picker.disabled || picker.readonly || picker.pending ||
+            event.target !== picker || event.composedPath()[0] !== picker.focusElement ||
+            !['Enter', ' ', 'ArrowUp', 'ArrowDown'].includes(event.key) ||
+            event.ctrlKey || event.altKey || event.metaKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (pending || event.repeat) return;
+        pending = requestAnimationFrame(() => {
+            pending = requestAnimationFrame(() => {
+                pending = 0;
+                if (!picker.isConnected || document.activeElement !== picker || picker.open ||
+                    picker.disabled || picker.readonly || picker.pending) return;
+                const controller = new AbortController();
+                picker.addEventListener('sp-opened', () => {
+                    controller.abort();
+                    if (picker.open && document.activeElement === picker)
+                        picker.optionsMenu.focusOnFirstSelectedItem();
+                }, {once:true, signal:controller.signal});
+                picker.addEventListener('sp-closed', () => controller.abort(),
+                    {once:true, signal:controller.signal});
+                picker.toggle(true);
+            });
+        });
+    }, true);
+}
