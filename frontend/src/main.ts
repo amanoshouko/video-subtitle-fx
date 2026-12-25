@@ -47,7 +47,7 @@ let schema: [
 ][] = [];
 let defaults: Settings = {}, styleDefaults: Record<string, Settings> = {}, stylePatches: Record<string, Settings> = {};
 let globalScope = false, snap = true;
-let fileHandle: any = null, projectDirty = false;
+let fileHandle: any = null, projectDirty = false, saveBusy = false, projectEpoch = 0, editRevision = 0;
 let outputToken = '', outputPath = '', recoveryBusy = false, recoveryRevision = -1;
 let monitorBounds: number[] | null = null, boundsCue = '', boundsTime = -1;
 let selectedIds = new Set<string>(), sharedScope = '', copiedStyle: Settings | null = null, copiedSegment: {
@@ -56,6 +56,7 @@ let selectedIds = new Set<string>(), sharedScope = '', copiedStyle: Settings | n
     end: number;
 } | null = null, regionLoop = false, charTapping = false, charFirst: number | null = null;
 let mediaToken = '', mediaDuration = 0, exportId = '', exportBusy = false, exportReady = false, exportTimer = 0;
+let exportStarting = false, exportCancelRequested = false, exportCancelling = false;
 let proxyPending=false, proxyFailed=false, mediaStillURL='', stillPending=false, stillSeq=0;
 let waveform: number[] = [], onsets: number[] = [], waveStep = .01, tapping = false, tapBusy = false;
 const video = el<HTMLVideoElement>('video');
@@ -86,7 +87,7 @@ function restoreHistory(entry: HistoryEntry) {
 }
 function undoMark() { undoStack.push(captureHistory()); if (undoStack.length > 80) undoStack.shift(); redoStack = []; updateUndo(); }
 function updateUndo() { setDisabled('undo', !undoStack.length); setDisabled('redo', !redoStack.length); }
-function markDirty() { projectDirty = true; text('save-state', '未保存'); }
+function markDirty() { editRevision++; projectDirty = true; text('save-state', '未保存'); }
 function change(fn: () => void, msg = '已修改本句') { undoMark(); fn(); stateVersion++; markDirty(); renderAll(); status(msg); }
 function doUndo() { if (undoStack.length) { redoStack.push(captureHistory()); restoreHistory(undoStack.pop()!); status('撤销完成'); } }
 function doRedo() { if (redoStack.length) { undoStack.push(captureHistory()); restoreHistory(redoStack.pop()!); status('重做完成'); } }
@@ -368,7 +369,7 @@ async function pump() {
             overlay.src = url;
             if (prev)
                 URL.revokeObjectURL(prev);
-            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.3 工作台');
+            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.4 工作台');
             updateMonitorEdit();
         }
     }
@@ -747,7 +748,7 @@ function renderAdvanced() {
     });
 }
 function renderProjectName(name: string) { text('project-name', name); text('save-state', projectDirty ? '未保存' : '已打开'); }
-async function checkReplace() { return !projectDirty || await confirmAction('当前工程尚未保存。仍要打开其他工程吗？'); }
+async function checkReplace() { if (saveBusy) { status('请等待当前工程保存完成'); return false; } return !projectDirty || await confirmAction('当前工程尚未保存。仍要打开其他工程吗？'); }
 function installProject(p: Project, name: string, handle: any) {
     if (playing)
         togglePlay();
@@ -764,6 +765,7 @@ function installProject(p: Project, name: string, handle: any) {
         video.hidden = true;
         video.load();
     }
+    projectEpoch++; editRevision++;
     project = p;
     fileHandle = handle;
     projectDirty = false;
@@ -820,11 +822,16 @@ catch (e: any) {
         status('打开工程失败：' + e.message);
 } }
 async function saveNative(saveAs = false) {
+    if (saveBusy) { status('工程正在保存，请稍候'); return; }
+    saveBusy = true;
+    const epoch = projectEpoch;
     try {
         let handle = saveAs ? null : fileHandle;
         const pick = (window as any).showSaveFilePicker;
         if (!handle && pick)
             handle = await pick({ suggestedName: '字幕工程-v0.7.json', types: [{ description: '字幕工程（兼容旧版）', accept: { 'application/json': ['.json'] } }] });
+        if (epoch !== projectEpoch) return;
+        const revision = editRevision;
         const data = await api('/api/project/save', { project });
         const content = JSON.stringify(data, null, 2);
         if (handle) {
@@ -838,20 +845,26 @@ async function saveNative(saveAs = false) {
                 throw e;
             }
             ;
-            fileHandle = handle;
-            renderProjectName(handle.name);
+            if (epoch === projectEpoch) { fileHandle = handle; renderProjectName(handle.name); }
         }
         else
             download(new Blob([content], { type: 'application/json' }), '字幕工程-v0.7.json');
-        projectDirty = false;
-        text('save-state', '已保存');
-        void clearRecovery();
-        status('已保存原生字幕工程（兼容 v0.6.2）');
+        if (epoch !== projectEpoch) return;
+        if (revision === editRevision) {
+            projectDirty = false;
+            text('save-state', '已保存');
+            void clearRecovery();
+            status('已保存原生字幕工程（兼容 v0.6.2）');
+        } else {
+            text('save-state', '未保存');
+            status('已保存当时快照，后续修改仍未保存');
+            void saveRecovery();
+        }
     }
     catch (e: any) {
         if (e.name !== 'AbortError')
             status('工程未保存：' + String(e));
-    }
+    } finally { saveBusy = false; }
 }
 async function importText() {
     const input = el<HTMLInputElement>('txt-input');
@@ -873,7 +886,7 @@ async function importText() {
             p.native.video = p.videoPath;
             p.native.output = clone(project.native.output);
             p.native.music = clone(project.native.music || {});
-        } project = p; selectedId = p.cues[0]?.id || ''; now = 0; }, '已导入 ' + f.name + ' · ' + p.cues.length + ' 句 · ' + p.encoding + (p.untimed ? ' · ' + p.untimed + ' 行待点拍' : ''));
+        } projectEpoch++; project = p; selectedId = p.cues[0]?.id || ''; selectedIds = new Set(selectedId ? [selectedId] : []); now = 0; }, '已导入 ' + f.name + ' · ' + p.cues.length + ' 句 · ' + p.encoding + (p.untimed ? ' · ' + p.untimed + ' 行待点拍' : ''));
         fileHandle = null;
         renderProjectName(f.name);
     }
@@ -950,65 +963,71 @@ function showExport() { if (playing)
     return;
 } const opts = project.native?.output; el<HTMLElementTagNameMap['sp-textfield']>('export-name').value = opts?.name || 'subs'; for (const key of ['prores', 'webm', 'png', 'preview', 'burned'])
     el<HTMLInputElement>('fmt-' + key).checked = opts ? Boolean(opts['fmt_' + key]) : key === 'prores'; el<HTMLElementTagNameMap['sp-number-field']>('export-start').value = 0; el<HTMLElementTagNameMap['sp-number-field']>('export-end').value = mediaDuration || project.duration; text('output-path', outputToken ? outputPath : outputPath ? '旧目录：' + outputPath + '（请重新选择）' : '默认下载保存');setDisabled('output-open',!outputToken); text('export-message', '等待开始'); el<HTMLProgressElement>('export-progress').value = 0; d.showModal(); }
+function resetExportStart(message: string) {
+    exportBusy = false; exportReady = false; exportId = '';
+    setDisabled('export-go', false); setDisabled('export-cancel', false);
+    text('export-cancel', '关闭'); text('export-message', message);
+}
 async function startExport() {
-    if (exportBusy || exportReady)
-        return;
-    const formats: string[] = [];
-    for (const key of ['prores', 'webm', 'png', 'preview', 'burned'])
-        if (el<HTMLInputElement>('fmt-' + key).checked)
-            formats.push(key === 'burned' ? 'burned_mov' : key);
-    if (project.untimed && !await confirmAction('还有 ' + project.untimed + ' 行没有时间，不会参与导出。仍要继续吗？'))
-        return;
-    const end = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-end').value), start = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-start').value), name = el<HTMLElementTagNameMap['sp-textfield']>('export-name').value;
-    if (project.cues.some(c => c.start >= end || c.end <= start) && !await confirmAction('部分字幕在导出区间外，继续吗？'))
-        return;
-    exportBusy = true;
+    if (exportBusy || exportReady) return;
+    exportBusy = true; exportStarting = true; exportCancelRequested = false;
     setDisabled('export-go', true);
     text('export-cancel', '取消导出');
     text('export-message', '正在启动渲染任务…');
     try {
+        const formats: string[] = [];
+        for (const key of ['prores', 'webm', 'png', 'preview', 'burned'])
+            if (el<HTMLInputElement>('fmt-' + key).checked) formats.push(key === 'burned' ? 'burned_mov' : key);
+        if (project.untimed && !await confirmAction('还有 ' + project.untimed + ' 行没有时间，不会参与导出。仍要继续吗？')) {
+            resetExportStart('已取消'); return;
+        }
+        const end = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-end').value), start = Number(el<HTMLElementTagNameMap['sp-number-field']>('export-start').value), name = el<HTMLElementTagNameMap['sp-textfield']>('export-name').value;
+        if (project.cues.some(c => c.start >= end || c.end <= start) && !await confirmAction('部分字幕在导出区间外，继续吗？')) {
+            resetExportStart('已取消'); return;
+        }
+        if (exportCancelRequested) { resetExportStart('已取消'); return; }
         const snapshot = { width: project.width, height: project.height, fps: project.fps, duration: project.duration, cues: clone(project.cues) };
         let planToken = '';
         if (outputToken) {
             const plan = await api('/api/output/plan', { token: outputToken, name, formats });
+            if (exportCancelRequested) { resetExportStart('已取消'); return; }
             if (plan.existing.length && !await confirmAction('确认覆盖以下同名成果？\n' + plan.existing.join('\n'))) {
-                exportBusy = false;
-                setDisabled('export-go', false);
-                text('export-cancel', '关闭');
-                text('export-message', '保留原有结果，已取消');
-                return;
+                resetExportStart('保留原有结果，已取消'); return;
             }
             planToken = plan.token;
         }
+        if (exportCancelRequested) { resetExportStart('已取消'); return; }
         const issues = await api('/api/preflight', { project, start, end, sample: false });
+        if (exportCancelRequested) { resetExportStart('已取消'); return; }
         const serious = issues.filter((i: any) => i.kind !== '时间范围');
         if (serious.length && !await confirmAction('出片检查发现 ' + serious.length + ' 项问题：\n' + serious.slice(0, 5).map((i: any) => i.kind + '：' + i.message).join('\n') + '\n仍要继续？')) {
-            exportBusy = false;
-            setDisabled('export-go', false);
-            text('export-cancel', '关闭');
-            text('export-message', '请先修复检查问题');
-            return;
+            resetExportStart('请先修复检查问题'); return;
         }
-        const r = await api('/api/export/start', { project: snapshot, formats, name, start, end, mediaToken, planToken });
-        exportId = r.id;
-        music();
-        project.native.output = { name, out_dir: outputPath || project.native.output?.out_dir || '', fmt_prores: formats.includes('prores'), fmt_webm: formats.includes('webm'), fmt_png: formats.includes('png'), fmt_preview: formats.includes('preview'), fmt_burned: formats.includes('burned_mov') };
-        markDirty();
-        void pollExport();
-    }
-    catch (e) {
-        exportBusy = false;
-        setDisabled('export-go', false);
-        text('export-cancel', '关闭');
-        text('export-message', '导出失败：' + String(e));
+        if (exportCancelRequested) { resetExportStart('已取消'); return; }
+        // Assign the job ID before sending so cancellation can win even if the
+        // start request hasn't reached the server yet.
+        exportId = crypto.randomUUID().replace(/-/g, '');
+        await api('/api/export/start', { id: exportId, project: snapshot, formats, name, start, end, mediaToken, planToken });
+        if (!exportCancelRequested) {
+            music();
+            project.native.output = { name, out_dir: outputPath || project.native.output?.out_dir || '', fmt_prores: formats.includes('prores'), fmt_webm: formats.includes('webm'), fmt_png: formats.includes('png'), fmt_preview: formats.includes('preview'), fmt_burned: formats.includes('burned_mov') };
+            markDirty();
+        }
+    } catch (e) {
+        if (!exportCancelRequested || !exportId) resetExportStart('导出失败：' + String(e));
+    } finally {
+        exportStarting = false;
+        if (exportId && !exportCancelling) void pollExport();
     }
 }
 async function pollExport() {
-    if (!exportId)
-        return;
+    if (!exportId || exportStarting || exportCancelling) return;
+    const id = exportId;
+    clearTimeout(exportTimer);
     try {
-        const r = await fetch('/api/export/status?id=' + exportId);
+        const r = await fetch('/api/export/status?id=' + id);
         const j = await r.json();
+        if (id !== exportId || exportCancelling) return;
         if (!r.ok)
             throw Error(j.error);
         el<HTMLProgressElement>('export-progress').value = 100 * (j.done || 0) / Math.max(1, j.total || 1);
@@ -1020,6 +1039,7 @@ async function pollExport() {
         exportBusy = false;
         if (j.status === 'ready') {
             exportReady = true;
+            exportCancelRequested = false;
             text('export-message', '导出已完成，请点击下载；多格式/PNG 将打包 ZIP');
             el<HTMLProgressElement>('export-progress').value = 100;
             el('export-download').hidden = false;
@@ -1040,25 +1060,45 @@ async function pollExport() {
             status(j.status === 'cancelled' ? '已取消导出' : '导出失败');
         }
         exportId = '';
+        exportCancelRequested = false;
         exportReady = false;
         el('export-download').hidden = true;
         text('export-cancel', '关闭');
         setDisabled('export-go', false);
     }
     catch (e) {
+        if (id !== exportId || exportCancelling) return;
         text('export-message', '状态读取失败：' + String(e));
         exportTimer = window.setTimeout(pollExport, 1500);
     }
 }
 function downloadExport() { if (!exportId || !exportReady)
     return; const a = document.createElement('a'); a.href = '/api/export/download?id=' + exportId; a.download = ''; a.click(); text('export-message', '正在保存导出文件…'); exportTimer = window.setTimeout(pollExport, 800); }
-async function closeExport() { if (exportBusy || exportReady) {
-    if (!await confirmAction(exportBusy ? '确认取消当前导出？' : '确认放弃已经导出的文件？'))
+async function closeExport() {
+    if (exportBusy || exportReady) {
+        if (exportCancelling || exportCancelRequested) return;
+        const id = exportId;
+        if (!await confirmAction(exportBusy ? '确认取消当前导出？' : '确认放弃已经导出的文件？')) return;
+        // Startup may have finished while the confirmation was open.
+        if (!exportBusy && !exportReady) return;
+        if (id && id !== exportId) return;
+        exportCancelRequested = true;
+        text('export-message', '正在取消…');
+        setDisabled('export-cancel', true);
+        if (!exportId) return; // preflight will stop before sending a job
+        exportCancelling = true;
+        clearTimeout(exportTimer);
+        try { await api('/api/export/cancel', { id: exportId, pending: true }); }
+        catch (e) { exportCancelRequested = false; text('export-message', '取消失败：' + String(e)); }
+        finally {
+            exportCancelling = false;
+            setDisabled('export-cancel', false);
+            if (!exportStarting) void pollExport();
+        }
         return;
-    await api('/api/export/cancel', { id: exportId });
-    void pollExport();
-    return;
-} clearTimeout(exportTimer); el<HTMLDialogElement>('export-dialog').close(); }
+    }
+    clearTimeout(exportTimer); el<HTMLDialogElement>('export-dialog').close();
+}
 function drawWave() { const canvas = el<HTMLCanvasElement>('waveform'); const w = Math.min(16000, Math.max(1, canvas.clientWidth * devicePixelRatio)), h = Math.max(1, canvas.clientHeight * devicePixelRatio); canvas.width = w; canvas.height = h; const ctx = canvas.getContext('2d'); if (!ctx || !waveform.length)
     return; ctx.strokeStyle = '#91c9d6'; ctx.beginPath(); for (let x = 0; x < w; x++) {
     const a = Math.floor(x / w * project.duration / waveStep), b = Math.max(a + 1, Math.floor((x + 1) / w * project.duration / waveStep));
@@ -1470,8 +1510,8 @@ async function inspectOutput(sample: boolean) { const box = el('inspection-list'
 catch (e) {
     text('inspection-info', '检查失败：' + String(e));
 } }
-async function saveRecovery() { if (!projectDirty || recoveryBusy || recoveryRevision === stateVersion)
-    return; recoveryBusy = true; const revision = stateVersion; try {
+async function saveRecovery() { if (!projectDirty || recoveryBusy || recoveryRevision === editRevision)
+    return; recoveryBusy = true; const revision = editRevision; try {
     await api('/api/recovery/save', { project, name: el('project-name').textContent });
     recoveryRevision = revision;
 }
@@ -1481,15 +1521,15 @@ catch (e) {
 finally {
     recoveryBusy = false;
 } }
-async function clearRecovery() { try {
-    while (recoveryBusy)
-        await new Promise(r => setTimeout(r, 30));
-    await api('/api/recovery/clear', {});
-    recoveryRevision = -1;
+async function clearRecovery() {
+    const revision = editRevision;
+    while (recoveryBusy) await new Promise(r => setTimeout(r, 30));
+    if (projectDirty || revision !== editRevision) return;
+    recoveryBusy = true;
+    try { await api('/api/recovery/clear', {}); recoveryRevision = -1; }
+    catch (e) { status('恢复快照未清理：' + String(e)); }
+    finally { recoveryBusy = false; if (projectDirty) void saveRecovery(); }
 }
-catch (e) {
-    status('恢复快照未清理：' + String(e));
-} }
 async function offerRecovery() { try {
     const response = await fetch('/api/recovery');
     const candidates = await response.json();

@@ -167,6 +167,7 @@ def catalog():
     return entries
 
 JOBS={}
+CANCELLED_STARTS=set()
 JOBS_LOCK=threading.RLock()
 MEDIA={}
 MEDIA_LOCK=threading.RLock()
@@ -248,11 +249,14 @@ def export_worker(job,project,formats,video,start,end,name,plan=None):
                 job["log"]=str(message)[-400:]
             with LOCK:
                 result=G.render_job(opts,on_log=log,on_progress=progress,should_cancel=job["cancel"].is_set)
-            if not result or job["cancel"].is_set():
+            if not result:
                 job["status"]="cancelled";return
             if plan:
+                # A committed direct export cannot be described as cancelled.
                 job.update(status="saved",outputs=[str(v) for v in result.values()])
                 return
+            if job["cancel"].is_set():
+                job["status"]="cancelled";return
             files=[Path(v) for v in result.values()]
             if len(files)==1 and files[0].is_file():
                 target=destination/files[0].name;shutil.move(str(files[0]),target)
@@ -265,7 +269,9 @@ def export_worker(job,project,formats,video,start,end,name,plan=None):
                                 if job["cancel"].is_set():raise InterruptedError("已取消")
                                 archive.write(frame,path.name+"/"+frame.name)
                         else:archive.write(path,path.name)
-            job.update(path=target,status="ready")
+            with JOBS_LOCK:
+                if job["cancel"].is_set():job["status"]="cancelled"
+                else:job.update(path=target,status="ready")
     except Exception as exc:
         job.update(status="cancelled" if job["cancel"].is_set() else "error",error=str(exc))
     finally:
@@ -438,8 +444,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.file_response(entry["proxy_path"])
                 return self.file_response(Path(entry["path"]))
             if url.path=="/api/export/status":
-                job=JOBS.get(parse_qs(url.query).get("id",[""])[0])
-                if not job:return self.json(404,{"error":"任务不存在"})
+                key=parse_qs(url.query).get("id",[""])[0]
+                with JOBS_LOCK:
+                    job=JOBS.get(key)
+                    if key in CANCELLED_STARTS:return self.json(200,{"status":"cancelled"})
+                    if not job:return self.json(404,{"error":"任务不存在"})
                 return self.json(200,{k:job.get(k) for k in ("status","done","total","log","error","name","outputs")})
             if url.path=="/api/export/download":
                 key=parse_qs(url.query).get("id",[""])[0];job=JOBS.get(key)
@@ -561,10 +570,15 @@ class Handler(BaseHTTPRequestHandler):
                     MEDIA.clear();MEDIA[token]={"path":path,"info":info,"cancel":threading.Event()}
                 return self.json(200,{"token":token,"path":path,"name":Path(path).name,**info})
             if self.path=="/api/export/cancel":
-                job=JOBS.get(payload["id"])
-                if job and job["status"]=="running":job["cancel"].set()
-                elif job and job["status"]=="ready":
-                    job["status"]="cancelled";shutil.rmtree(job["folder"],ignore_errors=True)
+                key=payload.get("id", "")
+                if not isinstance(key,str) or not re.fullmatch(r"[0-9a-f]{32}",key):raise ValueError("无效导出任务 ID")
+                with JOBS_LOCK:
+                    job=JOBS.get(key)
+                    if job and job["status"]=="running":job["cancel"].set()
+                    elif job and job["status"]=="ready":
+                        job["status"]="cancelled";shutil.rmtree(job["folder"],ignore_errors=True)
+                    elif not job and payload.get("pending"):CANCELLED_STARTS.add(key)
+                    elif not job and key not in CANCELLED_STARTS:return self.json(404,{"error":"任务不存在"})
                 return self.json(200,{"ok":True})
             if self.path=="/api/project/raw":
                 return self.json(200,C.replace_lyrics(payload["project"],payload["lyrics"]))
@@ -645,10 +659,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("导出范围超过视频时长")
                 if not project["cues"]:raise ValueError("没有可渲染的字幕")
                 # Match the user's explicit export request; the stable engine does transactional writes into a private folder.
+                key=payload.get("id") or uuid.uuid4().hex
+                if not isinstance(key,str) or not re.fullmatch(r"[0-9a-f]{32}",key):raise ValueError("无效导出任务 ID")
                 with JOBS_LOCK:
+                    if key in CANCELLED_STARTS:return self.json(200,{"id":key})
+                    if key in JOBS:raise ValueError("导出任务 ID 已使用")
                     if any(j["status"] in ("running","ready") for j in JOBS.values()):
                         raise ValueError("已有导出，请先下载或取消")
-                    key=uuid.uuid4().hex
                     dest=tempfile.mkdtemp(prefix=f"subfx-v07-result-{os.getpid()}-")
                     job=dict(status="running",done=0,total=max(1,round((end-start)*project["fps"])),
                              log="",name=name,folder=dest,cancel=threading.Event())

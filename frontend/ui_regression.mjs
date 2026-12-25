@@ -266,6 +266,41 @@ const execute=async (page) => {
     await click('scope-global');const originalGlobal=await value('param-size');await op('我的预设');await page.locator('#preset-name input').fill('全局回归');await click('preset-save');await wait('preset-info','已保存');await click('preset-close');
     await click('scope-global');await fill('param-size',Number(originalGlobal)+1);await op('我的预设');await pick('preset-scope','global');await page.locator('.preset-row').filter({hasText:'全局回归'}).getByRole('button',{name:'套用',exact:true}).click();await wait('status','已套用工程样式预设');assert(await value('param-size')===originalGlobal,'Global personal preset restores engineering defaults');
     await op('我的预设');await page.locator('.preset-row').filter({hasText:'全局回归'}).getByRole('button',{name:'删除'}).click();await wait('preset-list','暂无');await click('preset-close');await click('scope-cue');log('Actual global preset save, restore, delete');
+    // Cancellation must stop both preflight and a start request delayed before the server.
+    const exportDialog=page.locator('#export-dialog');
+    let preflightArrived, releasePreflight;
+    const preflightSeen=new Promise(r=>preflightArrived=r), preflightGate=new Promise(r=>releasePreflight=r);
+    let prematureStarts=0;
+    const detectStart=r=>{if(r.url().endsWith('/api/export/start'))prematureStarts++};
+    page.on('request',detectStart);
+    await page.route('**/api/preflight',async route=>{preflightArrived();await preflightGate;await route.continue()},{times:1});
+    await page.keyboard.press('Control+e');await exportDialog.waitFor({state:'visible'});
+    await fill('export-start',0);await fill('export-end',1);
+    await click('export-go');await preflightSeen;
+    try{await click('export-cancel');await wait('export-message','正在取消');}
+    finally{releasePreflight()}
+    await wait('export-message','已取消');
+    assert(prematureStarts===0,'Cancelled preflight did not send a start request');
+    page.off('request',detectStart);await click('export-cancel');
+
+    let startArrived, releaseStart;
+    const startSeen=new Promise(r=>startArrived=r), startGate=new Promise(r=>releaseStart=r);
+    await page.route('**/api/export/start',async route=>{startArrived(route.request().postDataJSON());await startGate;await route.continue()},{times:1});
+    await page.keyboard.press('Control+e');await exportDialog.waitFor({state:'visible'});
+    await fill('export-start',0);await fill('export-end',1);await click('export-go');
+    const delayedStart=await startSeen;
+    try{
+        const cancelled=page.waitForResponse(r=>r.url().endsWith('/api/export/cancel'));
+        await click('export-cancel');
+        const response=await cancelled;
+        assert(response.ok()&&response.request().postDataJSON().id===delayedStart.id&&/^[0-9a-f]{32}$/.test(delayedStart.id),'Cancel uses same valid job id before server start');
+    }finally{releaseStart()}
+    await wait('export-message','已取消');
+    const cancelledJob=await page.request.get(new URL('/api/export/status?id='+delayedStart.id,page.url()).href);
+    assert(cancelledJob.ok()&&(await cancelledJob.json()).status==='cancelled','Early cancellation is retained by server; no render job starts');
+    await click('export-cancel');
+    log('Actual export cancellation during preflight and before delayed server startup');
+
     // Actual export from UI; short transparent render with downloaded file.
     await page.keyboard.press('Control+e');await page.locator('#export-dialog').waitFor({state:'visible'});assert((await page.locator('#export').textContent()).trim()==='导出','Neutral export entry');assert(await page.locator('#fmt-prores').isChecked()&&!await page.locator('#fmt-preview').isChecked()&&!await page.locator('#fmt-burned').isChecked(),'Alpha default, no source compositing');await fill('export-start',0);await fill('export-end',1);assert(await value('export-end')==='1','Export range entered');
     await click('preflight');await wait('inspection-info','项问题|未发现');await click('inspection-close');
@@ -280,6 +315,30 @@ const execute=async (page) => {
     await click('import-txt');const pendingTxt=page.waitForEvent('filechooser');await click('txt-choose');await (await pendingTxt).setFiles(dir+'/input.txt');await wait('status','已导入');
     assert(await count()===3,'TXT import actual timecoded + automatically timed row');
     log('Actual TXT import file chooser and automatic subtitle generation');
+    assert(await page.locator('#cue-list .cue.active').count()===1,'TXT import selects first timed cue');
+    assert(!(await page.locator('#cue-text').evaluate(e=>e.disabled)),'TXT inspector editable immediately');
+    const editText=async value=>{const input=page.locator('#cue-text textarea');await input.fill(value);await input.press('Tab');await page.waitForFunction(v=>document.querySelector('.cue.active .cue-text')?.textContent===v,value)};
+    await editText('保存时序测试甲');
+    let saveArrived, releaseSave;
+    const saveSeen=new Promise(r=>saveArrived=r), saveGate=new Promise(r=>releaseSave=r);
+    await page.route('**/api/project/save',async route=>{const response=await route.fetch();saveArrived(route.request().postDataJSON());await saveGate;await route.fulfill({response})},{times:1});
+    const oldDownload=page.waitForEvent('download',{timeout:20000});
+    await click('save-project');
+    const oldState=await saveSeen;
+    try{
+        assert(oldState.project.cues[0].text==='保存时序测试甲','Original snapshot sent');
+        await editText('保存时序测试乙');
+        await click('save-project');await wait('status','正在保存');
+    }finally{releaseSave()}
+    const oldFile=await oldDownload;await oldFile.saveAs(dir+'/save-race.json');
+    const oldJson=await fs.readFile(dir+'/save-race.json','utf8');
+    assert(oldJson.includes('保存时序测试甲')&&!oldJson.includes('保存时序测试乙'),'Original download is consistent');
+    await wait('status','后续修改仍未保存');
+    assert((await page.locator('#save-state').textContent())==='未保存','Subsequent edit remains dirty');
+    const secondSave=await saved();
+    assert(secondSave.file.lyrics.includes('保存时序测试乙'),'Second save contains latest edit');
+    log('Actual save snapshot race, overlapping save prevention and TXT inspector selection');
+
 
         const proxyFixture={...fixture,lyrics:'[00:00.2] さくら\n[00:02.0] あした',video:dir+'/fixture-prores.mov'};
     await fs.writeFile(dir+'/proxy-project.json',JSON.stringify(proxyFixture),'utf8');await open(dir+'/proxy-project.json');await op('关联原素材');
