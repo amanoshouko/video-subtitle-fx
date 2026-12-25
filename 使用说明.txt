@@ -1,7 +1,8 @@
 字幕工具 · 视频歌词字幕层
 ================================
 
-v0.7.2 Spectrum 工作台
+v0.7.3 Spectrum 工作台
+  修复正常素材定位时偶发误生成代理、导致播放中断的问题。
   修复键盘定位后打开参数下拉菜单时偶发关闭的问题。
   已准备完整 Python、FFmpeg、字体后，下载 Release 的 frontend-dist.zip，
   将其解压到项目根目录（frontend\dist\index.html 应存在）。

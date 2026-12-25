@@ -187,8 +187,39 @@ const execute=async (page) => {
     s=await saved();assert(s.state.cues.find(c=>c.text==='空光星').size===67,'Chorus inheritance');
     await click('scope-cue');await choose('さくら');await selectCard('日记');await choose('あした');await selectCard('情绪');log('Global and per-cue scopes, Ctrl multiselect/deselect, both shared profiles, style switching');
     // Actual relink and waveform, then timeline operations.
+    // Capture the real initial-decode watchdog so the test can place its
+    // deadline deterministically inside a genuine later browser seek.
+    await page.evaluate(()=>{
+        const original=window.setTimeout;
+        window.setTimeout=function(callback,delay,...args){
+            const id=original.call(window,callback,delay,...args);
+            if(delay===3500 && typeof callback==='function'){
+                window.nativeDecodeWatchdog=()=>{clearTimeout(id);callback(...args)};
+                window.setTimeout=original;
+            }
+            return id;
+        };
+    });
+    const unexpectedProxies=[];
+    const observeProxy=r=>{if(new URL(r.url()).pathname==='/api/media/proxy')unexpectedProxies.push(r.url());};
+    page.on('request',observeProxy);
     await op('关联原素材');await wait('status','已关联');
     await page.waitForFunction(()=>{const v=document.querySelector('video');return v.readyState>=2&&v.duration>15},null,{timeout:20000});
+    const seekDeadline=await page.evaluate(()=>{
+        const v=document.querySelector('video');
+        if(typeof window.nativeDecodeWatchdog!=='function')throw Error('Missing real media watchdog');
+        v.currentTime=9;
+        const result={seeking:v.seeking,ready:v.readyState};
+        window.nativeDecodeWatchdog();
+        delete window.nativeDecodeWatchdog;
+        return result;
+    });
+    assert(seekDeadline.seeking&&seekDeadline.ready<2,'Decode watchdog runs during genuine pending seek');
+    await page.waitForFunction(()=>{const v=document.querySelector('video');return !v.seeking&&v.readyState>=2},null,{timeout:10000});
+    assert(!await page.locator('video').evaluate(v=>v.hidden),'Decoded native media remains visible during seek');
+    assert(!await page.locator('video').evaluate(v=>v.src.includes('proxy=1')),'Native source kept after seek deadline');
+    assert(unexpectedProxies.length===0,'No compatibility proxy for already-decoded native video');
+    page.off('request',observeProxy);
     await page.waitForTimeout(250);s=await saved();assert(s.state.fps===25&&s.state.width===640&&s.state.height===360,'Media probe dimensions/rate');
     log('Real local-video relink, decoded browser frame, exact FFmpeg probe');
     await choose('さくら');await click('locate-cue');await page.waitForFunction(()=>!document.querySelector('#monitor-edit').hidden,null,{timeout:20000});

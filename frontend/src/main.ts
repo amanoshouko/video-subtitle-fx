@@ -368,7 +368,7 @@ async function pump() {
             overlay.src = url;
             if (prev)
                 URL.revokeObjectURL(prev);
-            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.2 工作台');
+            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.3 工作台');
             updateMonitorEdit();
         }
     }
@@ -926,13 +926,22 @@ async function selectMedia(relink = false) {
         resetMediaStill();
         if(mediaURL.startsWith('blob:'))URL.revokeObjectURL(mediaURL);
         mediaToken=info.token;mediaDuration=info.dur;mediaURL='/api/media/file?token='+encodeURIComponent(mediaToken);
-        const token=mediaToken;video.onerror=()=>void ensureProxy(token);video.onloadedmetadata=()=>{if(token===mediaToken&&!video.videoWidth)void ensureProxy(token)};video.src=mediaURL;video.hidden=false;video.load();
+        const token=mediaToken;
+        // The watchdog is for initial decoding, not later user seeks.
+        // A decoded video can temporarily drop to HAVE_METADATA while seeking.
+        let nativeDecoded=false;
+        const markDecoded=()=>{if(token===mediaToken&&video.videoWidth>0&&video.readyState>=2)nativeDecoded=true};
+        video.onloadeddata=markDecoded;
+        video.oncanplay=markDecoded;
+        video.onerror=()=>void ensureProxy(token);
+        video.onloadedmetadata=()=>{if(token===mediaToken&&!video.videoWidth)void ensureProxy(token)};
+        video.src=mediaURL;video.hidden=false;video.load();
         video.muted=true;ctl('mute').selected=true;text('mute-label','静音');
         project.width=info.w;project.height=info.h;project.fps=info.fps;project.duration=Math.max(info.dur,...project.cues.map(c=>c.end));project.videoPath=info.path;now=0;
         stateVersion++;markDirty();renderAll();status('已关联 '+info.name+' · '+info.fps.toFixed(3)+' fps · 原路径随工程保存');
         text('media-track-label',info.name);void loadWave(info.token);
         // Some containers expose an audio track but silently fail to decode the video track.
-        window.setTimeout(()=>{if(token===mediaToken&&!mediaURL.includes('proxy=1')&&!proxyPending&&!proxyFailed&&(video.readyState<2||!video.videoWidth||video.error))void ensureProxy(token)},3500);
+        window.setTimeout(()=>{if(token===mediaToken&&!nativeDecoded&&!mediaURL.includes('proxy=1')&&!proxyPending&&!proxyFailed&&(video.readyState<2||!video.videoWidth||video.error))void ensureProxy(token)},3500);
     }catch(e){status('素材未关联：'+String(e))}finally{setDisabled('open-media',false)}
 }
 function showExport() { if (playing)

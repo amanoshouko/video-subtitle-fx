@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/icon.svg"><title>字幕工作台 · Spectrum v0.7.2</title></head>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/icon.svg"><title>字幕工作台 · Spectrum v0.7.3</title></head>
 <body><sp-theme color="dark" scale="medium" system="spectrum">
 <div class="app-shell">
 <header class="appbar">
@@ -61,7 +61,7 @@
 <div class="panel-footer"><span id="timeline-status">拖动字幕块可改时间 · 点击标尺定位</span><span>ProRes 4444 · RGBA</span></div>
 </section>
 </sp-split-view></main>
-<footer class="statusbar"><span><i class="online"></i><span id="status" role="status">连接本地 Python…</span></span><span id="frame-status">真实渲染 · 离线组件 · v0.7.2 工作台</span></footer>
+<footer class="statusbar"><span><i class="online"></i><span id="status" role="status">连接本地 Python…</span></span><span id="frame-status">真实渲染 · 离线组件 · v0.7.3 工作台</span></footer>
 </div>
 <dialog id="gallery-dialog" class="gallery-dialog"><div class="dialog-head"><div><span class="eyebrow">STYLE LIBRARY</span><h2>风格库</h2><p>悬停播放真实字幕动画，点击选择，再明确套用范围。</p></div><sp-action-button id="gallery-close" quiet title="关闭">×</sp-action-button></div><div class="library-toolbar"><sp-action-group quiet id="category"><sp-action-button selected data-category="全部">全部</sp-action-button><sp-action-button data-category="手写">手写</sp-action-button><sp-action-button data-category="Live">Live</sp-action-button><sp-action-button data-category="排版动效">排版动效</sp-action-button></sp-action-group><sp-search id="style-search" placeholder="搜索风格"></sp-search></div><div class="gallery-grid" id="gallery-grid"></div><div class="dialog-footer"><span id="gallery-selected">尚未选择</span><div><sp-button id="preset-open" variant="secondary">我的预设</sp-button><sp-picker value="cue" id="gallery-scope" aria-label="套用范围"><sp-menu-item value="cue">所选字幕</sp-menu-item><sp-menu-item value="global">工程样式</sp-menu-item></sp-picker><sp-button id="gallery-cancel" variant="secondary" treatment="outline">取消</sp-button><sp-button id="gallery-apply" variant="accent" disabled>套用所选风格</sp-button></div></div></dialog>
 <dialog id="inspection-dialog" class="gallery-dialog medium-dialog"><div class="dialog-head"><div><h2>出片检查</h2><p>歌词、时间范围、字体缺字、逐字拍点、Live 重叠和抽查画面。</p></div></div><div id="inspection-list" class="operation-content"></div><div class="dialog-footer"><span id="inspection-info"></span><div><sp-button id="inspection-close" variant="secondary">关闭</sp-button></div></div></dialog>
