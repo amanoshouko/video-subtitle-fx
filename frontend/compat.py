@@ -146,6 +146,8 @@ def cue_state(cue):
 def native_export(project):
     data=deepcopy(project.get("native") or defaults())
     base=deepcopy(project.get("globalSettings") or data["params"])
+    offset=float(base["offset"] or 0)
+    delta=offset-float(data["params"]["offset"] or 0)
     V.validate_settings(base,STYLE_KEYS+TIMING_KEYS);data["params"]=base
     if project.get("profiles") is not None:data["live_profiles"]=deepcopy(project["profiles"])
     data["video"]=project.get("videoPath",data["video"])
@@ -155,16 +157,20 @@ def native_export(project):
     existing=data.get("cues",{});lines=data["lyrics"].split("\n");result=[];items={}
     def append(cue,previous=None,raw=None,item=None):
         index=str(len(result)+1);item=deepcopy(item or {})
-        if previous and cue==previous and raw is not None:
+        # An offset-only edit must not rewrite raw timestamps, tags or beat notation.
+        if (previous and raw is not None
+                and abs(cue["start"]-previous["start"]-delta)<1e-8
+                and abs(cue["end"]-previous["end"]-delta)<1e-8
+                and dict(cue,start=previous["start"],end=previous["end"])==previous):
             result.append(raw)
             if item:items[index]=item
             return
         state=cue_state(cue)
         suffix=G.beat_suffix(cue.get("beats",[]))
         body=cue["text"].replace("\r","").replace("\n","\\n")
-        t=cue["start"]-float(base["offset"] or 0)
-        if t<0:raise ValueError("原始时间不能为负，请检查整体偏移")
-        m,sec=divmod(round(t*1000),60000)
+        millis=round((cue["start"]-offset)*1000)
+        if millis<0:raise ValueError("原始时间不能为负，请检查整体偏移")
+        m,sec=divmod(millis,60000)
         result.append(f"[{m:02d}:{sec/1000:06.3f}] {body}{suffix}")
         item.update(id=cue["id"].replace("-",""),duration=round(cue["end"]-cue["start"],6),
                     fields={key:state[key] for key in FIELDS if key not in cue.get("inherits",[]) and key not in cue.get("sharedInherits",[])})

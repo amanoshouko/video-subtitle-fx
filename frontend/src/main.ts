@@ -19,7 +19,7 @@ import '@spectrum-web-components/picker/sp-picker.js';
 import '@spectrum-web-components/menu/sp-menu-item.js';
 import './style.css';
 import { ask, confirmAction, installHints, installPickerKeyboard } from './workbench';
-import { type Settings, type Field, type Cue, type Project, type Style, type Init, clone, clamp, formatTime as fmt, timecode as tc, movementBounds, trimBounds, trimAt, snapInterval, splitCue, pasteAt } from './model';
+import { type Settings, type Field, type Cue, type Project, type Style, type Init, clone, clamp, formatTime as fmt, timecode as tc, movementBounds, trimBounds, trimAt, snapInterval, splitCue, pasteAt, withProjectOffset } from './model';
 import { api } from './api';
 type Control = HTMLElement & {
     value: string | number;
@@ -62,6 +62,8 @@ let waveform: number[] = [], onsets: number[] = [], waveStep = .01, tapping = fa
 const video = el<HTMLVideoElement>('video');
 const overlay = el<HTMLImageElement>('overlay');
 const chosen = () => project.cues.find(c => c.id === selectedId);
+const projectOffset = () => Number(project.globalSettings?.offset || 0);
+const overlap = () => Number(project.globalSettings?.overlap ?? .12);
 const styleBy = (name: string) => styles.find(s => s.name === name);
 const getURL = (name: string, frame: number) => '/api/gallery?name=' + encodeURIComponent(name) + '&frame=' + frame;
 const setDisabled = (id: string, disabled: boolean) => { ctl(id).disabled = disabled; };
@@ -110,8 +112,14 @@ function select(id: string, seek = false, e?: MouseEvent | KeyboardEvent) {
         selectedIds = new Set([id]);
     }
     const c = chosen();
-    if (seek && c) setTime(Math.min(project.duration, c.start + .6));
-    renderList(); renderTimeline(); renderInspector(); updateMonitorEdit(); requestRender();
+    if (seek && c) setTime(c.start + Math.min(.6, (c.end - c.start) / 2));
+    for (const clip of document.querySelectorAll<HTMLElement>('#cue-track .clip, #cue-list .cue[data-cue-id]')) {
+        const id = clip.dataset.cueId!;
+        clip.classList.toggle('active', id === selectedId);
+        clip.classList.toggle('selected', id !== selectedId && selectedIds.has(id));
+        if (clip.classList.contains('cue')) clip.setAttribute('aria-pressed', String(selectedIds.has(id)));
+    }
+    renderInspector(); updateMonitorEdit(); requestRender();
 }
 const targets = () => project.cues.filter(c => selectedIds.has(c.id) || (selectedIds.size === 0 && c.id === selectedId));
 function renderAll() { selectedIds = new Set([...selectedIds].filter(id => project.cues.some(c => c.id === id))); if (!selectedIds.has(selectedId)) selectedId = [...selectedIds][0] || ''; now = clamp(now, 0, project.duration); renderList(); renderTimeline(); renderInspector(); updateMeta(); updateUndo(); requestRender(); }
@@ -123,6 +131,7 @@ function renderList() {
         if (q && !c.text.toLowerCase().includes(q) && !c.card.toLowerCase().includes(q))
             return;
         const card = document.createElement('div');
+        card.dataset.cueId = c.id;
         card.className = 'cue' + (c.id === selectedId ? ' active' : selectedIds.has(c.id) ? ' selected' : '');
         card.tabIndex = 0;
         card.setAttribute('role', 'button');
@@ -209,6 +218,7 @@ function renderInspector() {
     renderAdvanced();
 }
 function renderTimeline() {
+    cancelGesture?.();
     const tr = el('track-content');
     tr.style.width = 'calc((100% - 100px) * ' + zoom + ')';
     const ruler = el('ruler');
@@ -229,6 +239,7 @@ function renderTimeline() {
         const clip = document.createElement('button');
         clip.type = 'button';
         clip.dataset.cueId = c.id;
+        clip.hidden = c.end <= 0;
         clip.className = 'clip' + (selectedId === c.id ? ' active' : selectedIds.has(c.id) ? ' selected' : '');
         clip.textContent = c.text;
         clip.title = c.text + ' · ' + fmt(c.start) + '–' + fmt(c.end);
@@ -238,55 +249,14 @@ function renderTimeline() {
             const handle = document.createElement('span');
             handle.className = 'trim-' + edge;
             handle.title = edge === 'left' ? '调整入点' : '调整出点';
-            handle.addEventListener('pointerdown', e => trimClip(e, c, edge, clip, lane));
+            handle.addEventListener('pointerdown', e => dragClip(e, c, lane, edge));
             clip.append(handle);
         }
         clip.addEventListener('click', e => select(c.id, false, e));
         clip.addEventListener('contextmenu', e => { e.preventDefault(); if (!selectedIds.has(c.id))
             select(c.id, false); showOperations(); });
         clip.addEventListener('dblclick', () => { select(c.id, true); ctl('cue-text').focus(); });
-        clip.addEventListener('pointerdown', e => {
-            if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey)
-                return;
-            e.stopPropagation();
-            const x = e.clientX, old = c.start, dur = c.end - c.start;
-            const width = lane.getBoundingClientRect().width;
-            let dragged = false;
-            if (!selectedIds.has(c.id))
-                selectedIds = new Set([c.id]);
-            selectedId = c.id;
-            const group = targets().map(v => ({ cue: v, start: v.start, end: v.end }));
-            const [lower, upper] = movementBounds(project.cues, selectedIds, mediaDuration || project.duration, Number(project.globalSettings?.overlap || .12), Number(project.globalSettings?.offset || 0));
-            const lo = old + lower, hi = old + upper;
-            const move = (ev: PointerEvent) => { const delta = (ev.clientX - x) / width * project.duration; if (Math.abs(ev.clientX - x) > 4) {
-                if (!dragged) {
-                    undoMark();
-                    dragged = true;
-                }
-                let candidate = clamp(old + Math.round(delta * project.fps) / project.fps, lo, hi);
-                const target = snapPosition(candidate, dur, c.id, lo, hi, width);
-                const shift = target[0] - old;
-                for (const row of group) {
-                    row.cue.start = row.start + shift;
-                    row.cue.end = row.end + shift;
-                    const otherClip=lane.querySelector<HTMLElement>('[data-cue-id="'+row.cue.id+'"]'); if(otherClip)otherClip.style.left=row.cue.start/project.duration*100+'%';
-                }
-                showSnap(target[1]);
-                clip.style.left = c.start / project.duration * 100 + '%';
-                clip.classList.add('active');
-                stateVersion++;
-                requestRender();
-            } };
-            const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); if (dragged) {
-                markDirty();
-                showSnap(null);
-                renderAll();
-                setTime(c.start + .1);
-                status('已移动字幕时间');
-            } };
-            window.addEventListener('pointermove', move);
-            window.addEventListener('pointerup', up, { once: true });
-        });
+        clip.addEventListener('pointerdown', e => dragClip(e, c, lane));
         lane.append(clip);
     }
     el('track-content').querySelector('.work-range')?.remove();
@@ -321,7 +291,41 @@ function renderTimeline() {
 }
 function seekFromEvent(e: MouseEvent) { const b = el('track-content').getBoundingClientRect(); setTime(Math.round(clamp((e.clientX - b.left) / b.width, 0, 1) * project.duration * project.fps) / project.fps); }
 function updatePlayhead() { el('playhead').style.left = (now / project.duration * 100) + '%'; text('timecode', tc(now, project.fps)); updateMonitorEdit(); }
-function updateMeta() { text('media-meta', project.width + ' × ' + project.height + ' · ' + project.fps.toFixed(3).replace(/\.?0+$/, '') + ' fps · 透明预览'); text('timeline-info', project.duration.toFixed(2) + ' 秒 · ' + Math.round(project.fps) + 'fps'); const stage = el('stage'); stage.style.aspectRatio = project.width + ' / ' + project.height; sizeStage(); updatePlayhead(); }
+function syncOffset() {
+    const value = projectOffset();
+    setControl('project-offset', value);
+    setDisabled('reset-offset', value === 0);
+    el('project-offset').parentElement!.classList.toggle('has-offset', value !== 0);
+    const early = project.cues.filter(c => c.start < 0).length;
+    const late = mediaDuration ? project.cues.filter(c => c.end > mediaDuration + .0005).length : 0;
+    const warnings = [early && early + ' 句从零秒前开始', late && late + ' 句超出素材结尾'].filter(Boolean);
+    text('timeline-status', warnings.join(' · ') || '拖动字幕块可改时间 · 工程偏移正数推迟，负数提前');
+}
+function applyOffset(value: number) {
+    const offset = Math.round(clamp(value, -3600, 3600) * 1000) / 1000;
+    if (!Number.isFinite(offset) || offset === projectOffset()) return syncOffset();
+    if (tapping || charTapping || tapBusy) {
+        syncOffset();
+        return status('请先结束点拍，再调整工程时间偏移');
+    }
+    try {
+        const shifted = withProjectOffset(project, offset, mediaDuration);
+        const label = offset === 0 ? '工程时间偏移已归零' : '全部字幕相对原始打点' + (offset > 0 ? '推迟 ' : '提前 ') + Math.abs(offset).toFixed(3) + ' 秒';
+        change(() => { project = shifted; }, label);
+    } catch (err) {
+        syncOffset();
+        status(String(err));
+    }
+}
+function updateMeta() {
+    const fps = Number(project.fps.toFixed(3)) + ' fps';
+    text('media-meta', project.width + ' × ' + project.height + ' · ' + fps + ' · 透明预览');
+    text('timeline-info', project.duration.toFixed(2) + ' 秒 · ' + fps);
+    syncOffset();
+    el('stage').style.aspectRatio = project.width + ' / ' + project.height;
+    sizeStage();
+    updatePlayhead();
+}
 type Splitter = HTMLElement & {
     splitterPos: number;
 };
@@ -350,7 +354,7 @@ async function pump() {
     pending = false;
     busy = true;
     const t = now, v = stateVersion, requestedId = selectedId, start = performance.now();
-    const snapshot = { width: project.width, height: project.height, fps: project.fps, duration: project.duration, cues: clone(project.cues) };
+    const snapshot = { width: project.width, height: project.height, fps: project.fps, duration: project.duration, cues: clone(dragPreview || project.cues) };
     try {
         const resp = await fetch('/api/frame', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project: snapshot, time: t, selected: playing ? '' : requestedId }) });
         if (!resp.ok) {
@@ -369,7 +373,7 @@ async function pump() {
             overlay.src = url;
             if (prev)
                 URL.revokeObjectURL(prev);
-            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.4 工作台');
+            text('frame-status', '真实渲染 ' + Math.round(performance.now() - start) + ' ms · 本地 Python · v0.7.5 工作台');
             updateMonitorEdit();
         }
     }
@@ -408,7 +412,7 @@ function tick(wall: number) {
     const bounds = project.native?.music?.range;
     if (regionLoop && bounds?.every((v: any) => typeof v === 'number') && now >= bounds[1])
         setTime(bounds[0]);
-    else if (loop && c && now >= c.end) {
+    else if (loop && c && c.end > 0 && now >= c.end) {
         setTime(c.start);
     }
     if (now >= project.duration) {
@@ -529,9 +533,6 @@ function showGallery() { if (playing)
     togglePlay(); gallerySelected = ''; ctl('gallery-scope').value = globalScope ? 'global' : 'cue'; category = '全部'; setControl('style-search', ''); text('gallery-selected', '尚未选择'); setDisabled('gallery-apply', true); renderGallery(); dialog.showModal(); }
 function closeGallery() { stopStyle(); dialog.close(); }
 function download(blob: Blob, filename: string) { const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 2000); }
-function snapPosition(candidate: number, dur: number, id: string, lo: number, hi: number, width: number): [number, number | null] {
-    return snapInterval(candidate, dur, id, project, now, width, snap, onsets, lo, hi, selectedIds);
-}
 function showSnap(t: number | null) { let node = el('snap-guide'); if (t === null) {
     node?.remove();
     return;
@@ -591,7 +592,7 @@ function renderAdvanced() {
     ][] = [...((globalScope || sharedScope) ? [['工程基础', basics] as [
                 string,
                 Field[]
-            ], ['工程时间', [['offset', '整体偏移 秒', 'number', -3600, 3600, .01], ['overlap', '字幕叠接 秒', 'number', 0, 2, .01], ['lead', '点拍提前 秒', 'number', 0, 2, .01]]] as [
+            ], ['工程时间', [['overlap', '字幕叠接 秒', 'number', 0, 2, .01], ['lead', '点拍提前 秒', 'number', 0, 2, .01]]] as [
                 string,
                 Field[]
             ]] : []), ...schema];
@@ -679,15 +680,8 @@ function renderAdvanced() {
                 }
                 else if (globalScope) {
                     const previous = clone(project.globalSettings || defaults);
-                    change(() => { project.globalSettings = { ...previous, [key]: val }; if (key === 'offset') {
-                        let delta = Number(val) - Number(previous.offset || 0);
-                        for (const c of project.cues) {
-                            c.start += delta;
-                            c.end += delta;
-                        }
-                        project.duration = Math.max(project.duration, ...project.cues.map(c => c.end));
-                    } for (const row of project.cues) {
-                        const st = mergedSettings(row);
+                    change(() => { project.globalSettings = { ...previous, [key]: val };
+                    for (const row of project.cues) {
                         if (row.inherits?.includes(key))
                             setCueField(row, key, val, true);
                     } }, '已修改工程默认参数（不同逐句值保留）');
@@ -1120,35 +1114,111 @@ async function loadWave(token: string) { waveform = []; onsets = []; drawWave();
     drawWave();
 }
 catch { } }
-function trimClip(e: PointerEvent, c: Cue, edge: 'left' | 'right', clip: HTMLElement, lane: HTMLElement) {
-    if (e.button !== 0)
-        return;
+// Keep transient positions out of saved projects, autosaves and undo history.
+let dragPreview: Cue[] | null = null;
+let cancelGesture: (() => void) | null = null;
+function timelineGesture(e: PointerEvent, threshold: number, preview: (x: number) => void, finish: (commit: boolean) => void) {
+    if (!e.isPrimary || cancelGesture) return;
+    const target = e.currentTarget as HTMLElement;
+    const events = new AbortController(), opts = { signal: events.signal };
+    let active = false;
+    const move = (ev: PointerEvent) => {
+        if (ev.pointerId !== e.pointerId || (!active && Math.abs(ev.clientX - e.clientX) < threshold)) return;
+        active = true;
+        preview(ev.clientX);
+    };
+    const end = (commit: boolean) => {
+        events.abort();
+        cancelGesture = null;
+        if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId);
+        if (!active) return;
+        if (commit) {
+            // The browser emits a click after pointerup. Do not seek or collapse a group.
+            const swallow = (click: MouseEvent) => { click.preventDefault(); click.stopImmediatePropagation(); };
+            window.addEventListener('click', swallow, { capture: true, once: true });
+            setTimeout(() => window.removeEventListener('click', swallow, true), 0);
+        }
+        finish(commit);
+    };
+    const cancel = () => end(false);
+    cancelGesture = cancel;
+    target.setPointerCapture(e.pointerId);
+    window.addEventListener('pointermove', move, opts);
+    window.addEventListener('pointerup', ev => {
+        if (ev.pointerId !== e.pointerId) return;
+        move(ev);
+        end(true);
+    }, opts);
+    target.addEventListener('lostpointercapture', ev => { if (ev.pointerId === e.pointerId) cancel(); }, opts);
+    window.addEventListener('pointercancel', ev => { if (ev.pointerId === e.pointerId) cancel(); }, opts);
+    window.addEventListener('blur', cancel, opts);
+    window.addEventListener('keydown', ev => {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); cancel(); }
+    }, { ...opts, capture: true });
+}
+function dragClip(e: PointerEvent, c: Cue, lane: HTMLElement, edge?: 'left' | 'right') {
+    if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey || !e.isPrimary) return;
     e.stopPropagation();
-    e.preventDefault();
-    const x = e.clientX, old = c.start, end = c.end, w = lane.getBoundingClientRect().width;
-    const originalBeats=[...(c.beats||[])];
-    const [lo,hi]=trimBounds(c,project.cues,edge,project.fps,mediaDuration||project.duration,Number(project.globalSettings?.overlap||.12),Number(project.globalSettings?.offset||0));
-    selectedId = c.id; selectedIds=new Set([c.id]);
-    let dragged = false;
-    const move = (ev: PointerEvent) => { if (Math.abs(ev.clientX - x) < 3 && !dragged)
-        return; if (!dragged) {
-        undoMark();
-        dragged = true;
-    } const delta = (ev.clientX - x) / w * project.duration, base = edge === 'left' ? old : end; const v = clamp(Math.round((base + delta) * project.fps) / project.fps, lo, hi); const target = snapPosition(v, 0, c.id, lo, hi, w); if (edge === 'left') {c.start=target[0];c.beats=originalBeats.map(b=>Math.round((old+b-c.start)*1000)/1000);}
-    else c.end=target[0]; showSnap(target[1]); clip.style.left = c.start / project.duration * 100 + '%'; clip.style.width = (c.end - c.start) / project.duration * 100 + '%'; stateVersion++; requestRender(); };
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); showSnap(null); if (dragged) {
-        markDirty();
-        renderAll();
-        status('字幕边缘已修剪');
-    } };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up, { once: true });
+    const ids = !edge && selectedIds.has(c.id) ? new Set(selectedIds) : new Set([c.id]);
+    const group = project.cues.filter(row => ids.has(row.id));
+    const nodes = new Map(Array.from(lane.querySelectorAll<HTMLElement>('.clip'), node => [node.dataset.cueId!, node]));
+    const width = lane.getBoundingClientRect().width, limit = mediaDuration || project.duration;
+    const base = edge === 'right' ? c.end : c.start;
+    const [lower, upper] = edge
+        ? trimBounds(c, project.cues, edge, project.fps, limit, overlap(), projectOffset())
+        : movementBounds(project.cues, ids, limit, overlap(), projectOffset(), project.fps);
+    const lo = edge ? lower : base + lower, hi = edge ? upper : base + upper;
+    let next = group;
+    const paint = (row: Cue) => {
+        const clip = nodes.get(row.id);
+        if (!clip) return;
+        clip.style.left = row.start / project.duration * 100 + '%';
+        clip.style.width = (row.end - row.start) / project.duration * 100 + '%';
+        clip.hidden = row.end <= 0;
+    };
+    timelineGesture(e, 3, x => {
+        const delta = (x - e.clientX) / width * project.duration;
+        const frame = edge ? Math.round((base + delta) * project.fps) / project.fps
+            : base + Math.round(delta * project.fps) / project.fps;
+        const [time, guide] = Math.abs(x - e.clientX) < 3 ? [base, null] :
+            snapInterval(clamp(frame, lo, hi), edge ? 0 : c.end - c.start, c.id, project, now, width, snap, onsets, lo, hi, ids);
+        const shift = time - base;
+        next = !shift ? group : edge ? [trimAt(c, edge, time)] :
+            group.map(row => ({ ...row, start: row.start + shift, end: row.end + shift }));
+        const moving = new Map(next.map(row => [row.id, row]));
+        dragPreview = project.cues.map(row => moving.get(row.id) || row);
+        next.forEach(paint);
+        showSnap(guide);
+        stateVersion++;
+        requestRender();
+    }, commit => {
+        showSnap(null);
+        const result = dragPreview;
+        dragPreview = null;
+        if (!commit || !result || next === group) {
+            group.forEach(paint);
+            stateVersion++;
+            requestRender();
+            return;
+        }
+        change(() => {
+            project.cues = result;
+            selectedId = c.id;
+            selectedIds = ids;
+        }, edge ? '字幕边缘已修剪' : '已移动 ' + ids.size + ' 句字幕');
+        if (!edge) {
+            const moved = chosen()!;
+            setTime(moved.start + Math.min(.1, (moved.end - moved.start) / 2));
+        }
+    });
 }
 async function tapNext() { if(mediaURL&&(video.seeking||video.readyState<2||proxyPending))return status('素材定位中，等待播放后再点拍'); if (tapBusy || !project.untimed)
     return; tapBusy = true; try {
     const at = mediaURL && !video.paused ? video.currentTime : now;
-    const p: Project = await api('/api/project/tap', { project, time: at });
-    change(() => { project = p; selectedId = p.cues.find(c => Math.abs(c.start - at) < .3)?.id || p.cues[0]?.id || ''; selectedIds = new Set(selectedId ? [selectedId] : []); }, '已点拍，剩余 ' + p.untimed + ' 行');
+    const revision = editRevision, epoch = projectEpoch;
+    const { tappedId, ...p }: Project & { tappedId: string } = await api('/api/project/tap', { project, time: at });
+    if (epoch !== projectEpoch || revision !== editRevision) return status('工程已变更，未写入这次点拍');
+    change(() => { project = p; selectedId = tappedId || p.cues[0]?.id || ''; selectedIds = new Set(selectedId ? [selectedId] : []); }, '已点拍，剩余 ' + p.untimed + ' 行');
     if (!p.untimed) {
         status('所有未定时字幕已点拍，Esc 退出或 Backspace 撤回');
     }
@@ -1162,15 +1232,36 @@ finally {
 function music() { if (!project.native)
     project.native = { format: 'subtitle-studio/1', lyrics: '', video: project.videoPath || '', params: clone(project.globalSettings || defaults), live_profiles: {}, output: { name: 'subs', out_dir: '', fmt_prores: true, fmt_webm: false, fmt_png: false, fmt_preview: false, fmt_burned: false } }; if (!project.native.music)
     project.native.music = { markers: [], range: [null, null] }; project.native.music.markers ??= []; project.native.music.range ??= [null, null]; return project.native.music; }
-function frameTime(t: number) { return Math.max(0, Math.round(t * project.fps) / project.fps); }
+function frameTime(t: number) { return clamp(Math.round(t * project.fps) / project.fps, 0, project.duration); }
+function rangeFromSelection() {
+    const rows = targets();
+    if (!rows.length) return status('请先选中字幕');
+    const start = Math.max(0, Math.min(...rows.map(c => c.start)));
+    const end = Math.max(...rows.map(c => c.end));
+    if (end <= start) return status('选中字幕全部在零秒之前，无法设置工作区间');
+    change(() => { music().range = [start, end]; }, '选区已设为工作区间');
+}
 function setRange(edge: number) { change(() => { const data = music(), r = [...data.range]; r[edge] = frameTime(now); if (r[0] !== null && r[1] !== null && r[0] >= r[1])
     r[1 - edge] = null; data.range = r; }, '已设置工作区间'); }
-function rangeDrag(e: PointerEvent) { if (e.button !== 0 || (e.target as HTMLElement).closest('.track-marker'))
-    return; const start = e.clientX, b = el('ruler').getBoundingClientRect(); const position = (x: number) => frameTime(clamp((x - b.left) / b.width, 0, 1) * project.duration); const up = (ev: PointerEvent) => { window.removeEventListener('pointerup', up); if (Math.abs(ev.clientX - start) > 5) {
-    const values = [position(start), position(ev.clientX)].sort((a, b) => a - b);
-    if (values[1] > values[0])
-        change(() => music().range = values, '已设置工作区间');
-} }; window.addEventListener('pointerup', up, { once: true }); }
+function rangeDrag(e: PointerEvent) {
+    if (e.button !== 0 || (e.target as HTMLElement).closest('.track-marker')) return;
+    const b = el('ruler').getBoundingClientRect();
+    const position = (x: number) => frameTime((x - b.left) / b.width * project.duration);
+    const start = position(e.clientX);
+    let end = start;
+    const band = document.createElement('div');
+    band.className = 'work-range';
+    timelineGesture(e, 5, x => {
+        end = position(x);
+        band.style.left = Math.min(start, end) / project.duration * 100 + '%';
+        band.style.width = Math.abs(end - start) / project.duration * 100 + '%';
+        if (!band.isConnected) el('track-content').append(band);
+    }, commit => {
+        band.remove();
+        if (commit && start !== end)
+            change(() => music().range = [Math.min(start, end), Math.max(start, end)], '已设置工作区间');
+    });
+}
 async function addMarker() { const name = await ask('段落标记名称', '副歌'); if (!name?.trim())
     return; change(() => { const m = music(); const t = frameTime(now); m.markers = m.markers.filter((v: any) => v.time !== t); m.markers.push({ time: t, label: name.trim().slice(0, 48) }); m.markers.sort((a: any, b: any) => a.time - b.time); }, '已添加段落标记'); }
 function copySelection(range: boolean) { const r = project.native?.music?.range; if (range && !(r?.every((v: any) => typeof v === 'number')))
@@ -1291,8 +1382,7 @@ function showOperations() {
                 installProject(p, '未命名工程', null);
                 markDirty();
             } }], ['另存为', () => void saveNative(true)], ['原文编辑', () => void showRaw()], ['所有功能与快捷键', showHelp], ['我的预设', () => void showPresets()]]);
-    group('段落与工作区间', [['添加段落 M', addMarker], ['设入点 I', () => setRange(0)], ['设出点 O', () => setRange(1)], ['从选中句设置', () => { const rows = targets(); if (rows.length)
-                change(() => music().range = [Math.min(...rows.map(c => c.start)), Math.max(...rows.map(c => c.end))], '选区已设为工作区间'); }], ['循环区间', () => { regionLoop = !regionLoop; status(regionLoop ? '循环区间开启' : '循环区间关闭'); }], ['清除区间', () => change(() => music().range = [null, null], '已清除区间')], ['导出区间', () => { const r = project.native?.music?.range; if (!r || r[0] == null || r[1] == null)
+    group('段落与工作区间', [['添加段落 M', addMarker], ['设入点 I', () => setRange(0)], ['设出点 O', () => setRange(1)], ['从选中句设置', rangeFromSelection], ['循环区间', () => { regionLoop = !regionLoop; status(regionLoop ? '循环区间开启' : '循环区间关闭'); }], ['清除区间', () => change(() => music().range = [null, null], '已清除区间')], ['导出区间', () => { const r = project.native?.music?.range; if (!r || r[0] == null || r[1] == null)
                 return status('请先设置区间'); showExport(); el<HTMLElementTagNameMap['sp-number-field']>('export-start').value = r[0]; el<HTMLElementTagNameMap['sp-number-field']>('export-end').value = r[1]; }]], '拖时间尺也可以设置工作区间；点击标记跳转，右键重命名/删除。');
     group('字幕与副歌复用', [['复制所选 Ctrl+C', () => copySelection(false)], ['复制工作区间', () => copySelection(true)], ['粘贴到播放头 Ctrl+V', () => pasteSelection(false)], ['拉伸粘贴到区间', () => pasteSelection(true)], ['复用整段样式', () => reuseChorus(true)], ['复用相对时间', () => reuseChorus(false)], ['逐字点拍本句', startCharTap], ['向前一位', () => reorderSelection(-1)], ['向后一位', () => reorderSelection(1)]]);
     group('样式复用', [['复制本句样式', () => { const c = chosen(); if (c) {
@@ -1379,7 +1469,8 @@ async function savePreset() { const name = el<HTMLElementTagNameMap['sp-textfiel
     return; await editPreset({ op: 'save', name, preset: state, overwrite }); }
 function applyPreset(state:Settings,name:string,global=false) {
     if(global){change(()=>{
-        const {live_profiles,...params}=state;
+        // Older saved style presets can include unrelated project timing.
+        const {live_profiles,offset,lead,...params}=state;
         project.globalSettings={...project.globalSettings,...params};project.profiles={...project.profiles,...(live_profiles||{})};
         for(const row of project.cues){
             for(const key of row.inherits||[])if(key in params)setCueField(row,key,params[key],true);
@@ -1465,6 +1556,7 @@ async function startCharTap() { const c = chosen(); if (!c)
     togglePlay(); }
 function tapCharacter() { if(mediaURL&&(video.seeking||video.readyState<2||proxyPending))return status('素材定位中，等待播放后再点拍');const c = chosen(); if (!c)
     return; const t = mediaURL && !video.paused ? video.currentTime : now; const count = [...c.text.replace(/\s/g, '')].length; if (charFirst === null) {
+    if (t < projectOffset()) return status('首字时间早于工程偏移，请后移播放头再点拍');
     change(() => { charFirst = t; const dur = c.end - c.start; c.start = t; c.end = t + dur; c.beats = []; project.duration = Math.max(project.duration, c.end); }, '已标记首字');
     if (count <= 1) status('逐字点拍完成，Esc 退出或 Backspace 撤回');
     return;
@@ -1548,27 +1640,31 @@ catch (e) {
     status('恢复检查失败：' + String(e));
 } }
 function boxSelect(e: PointerEvent) {
-    if (e.button !== 0 || e.target !== el('cue-track'))
-        return;
-    const lane = el('cue-track'), r = lane.getBoundingClientRect(), x = e.clientX;
-    let node: HTMLElement | null = null;
-    const move = (ev: PointerEvent) => { if (Math.abs(ev.clientX - x) < 4 && !node)
-        return; if (!node) {
-        node = document.createElement('div');
-        node.className = 'selection-box';
-        lane.append(node);
-    } node.style.left = Math.max(0, Math.min(x, ev.clientX) - r.left) + 'px'; node.style.width = Math.abs(x - ev.clientX) + 'px'; node.style.top = '0'; node.style.bottom = '0'; };
-    const up = (ev: PointerEvent) => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); if (node) {
+    const lane = el('cue-track');
+    if (e.button !== 0 || e.target !== lane) return;
+    const r = lane.getBoundingClientRect(), start = e.clientX - r.left;
+    const node = document.createElement('div');
+    node.className = 'selection-box';
+    node.style.top = node.style.bottom = '0';
+    let lo = start, hi = start;
+    timelineGesture(e, 4, x => {
+        const end = clamp(x - r.left, 0, r.width);
+        lo = Math.min(start, end);
+        hi = Math.max(start, end);
+        node.style.left = lo + 'px';
+        node.style.width = hi - lo + 'px';
+        if (!node.isConnected) lane.append(node);
+    }, commit => {
         node.remove();
-        const lo = clamp((Math.min(x, ev.clientX) - r.left) / r.width, 0, 1) * project.duration, hi = clamp((Math.max(x, ev.clientX) - r.left) / r.width, 0, 1) * project.duration;
-        const ids = project.cues.filter(c => c.start < hi && c.end > lo).map(c => c.id);
-        selectedIds = new Set(e.ctrlKey ? [...selectedIds, ...ids] : ids);
-        selectedId = ids[0] || (e.ctrlKey ? selectedId : '');
+        if (!commit || lo === hi) return;
+        const from = lo / r.width * project.duration, to = hi / r.width * project.duration;
+        const ids = project.cues.filter(c => c.start < to && c.end > from).map(c => c.id);
+        const add = e.ctrlKey || e.metaKey;
+        selectedIds = new Set(add ? [...selectedIds, ...ids] : ids);
+        selectedId = ids[0] || (add ? selectedId : '');
         renderAll();
-        status('已框选 ' + ids.length + ' 句');
-    } };
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up, { once: true });
+        status('已框选 ' + selectedIds.size + ' 句');
+    });
 }
 function reorderSelection(direction: number) { const c = chosen(); if (!c)
     return; const index = project.cues.indexOf(c), other = project.cues[index + direction]; if (!other)
@@ -1577,6 +1673,8 @@ function showHelp() { const box = el('operation-content'); if (!el<HTMLDialogEle
     el<HTMLDialogElement>('operation-dialog').showModal(); box.replaceChildren(); const pre = document.createElement('div'); pre.style.whiteSpace = 'pre-line'; pre.textContent = 'Ctrl+O 打开工程 · Ctrl+S 保存 · Ctrl+Shift+S 另存为\nCtrl+Z / Ctrl+Y 撤销/重做 · Ctrl+G 风格库 · Ctrl+E 导出 · F5 播放 · F11 专注预览\nCtrl/Shift 点击或时间轴空白拖动框选 · Ctrl+A 全选\nCtrl+C / Ctrl+V 复制/粘贴字幕 · Space 播放/暂停/点拍\nI/O 设置工作区间，M 添加段落 · Esc 结束点拍\n点拍时 Backspace 可撤销最近一次；字幕边缘拖动修剪，中部拖动平移。\n导入 TXT/LRC 后可保留原时间，或为没有时间的行按间隔生成初始时间。\n默认交付真实 ProRes 4444 透明字幕，可选 PNG、VP9、带底片预览。\n工程样式、共享主副歌、本句参数互相区分，原版 JSON 兼容。'; box.append(pre); }
 function clickFocus(){const view=el('monitor').closest('.viewer')!;view.classList.toggle('focus-monitor');requestAnimationFrame(sizeStage)}
 function bind() {
+    listen('project-offset', 'change', () => applyOffset(Number(ctl('project-offset').value)));
+    click('reset-offset', () => applyOffset(0));
     installHints();
     click('project-menu', showOperations);
 
@@ -1635,7 +1733,7 @@ function bind() {
     updateNumber('position-slider', 'y', v => clamp(v / 100, 0, 1));
     for(const [id,edge] of [['cue-start','left'],['cue-end','right']] as const)listen(id,'change',()=>{
         const c=chosen(),v=Number(ctl(id).value);if(!c||!Number.isFinite(v))return;
-        const [lo,hi]=trimBounds(c,project.cues,edge,project.fps,mediaDuration||project.duration,Number(project.globalSettings?.overlap||.12),Number(project.globalSettings?.offset||0));
+        const [lo,hi]=trimBounds(c,project.cues,edge,project.fps,mediaDuration||project.duration,overlap(),projectOffset());
         change(()=>Object.assign(c,trimAt(c,edge,clamp(Math.round(v*1000)/1000,lo,hi))),'字幕边缘已修剪');
     });
     listen('color', 'change', () => { const c = chosen(); if (c)
@@ -1671,8 +1769,11 @@ function bind() {
         const st=project.globalSettings||defaults,c:Cue={id:crypto.randomUUID(),start,end:Math.min(limit,start+2.8,upcoming?.start??Infinity),text:value.trim(),card:st.collection||'手写',size:Number(st.size||96),x:Number(st.pos_x||.5),y:Number(st.pos_y||.83),opacity:Number(st.opacity||94),settings:clone(st),inherits:Object.keys(st),kana:st.kana??true};
         change(()=>{if(previous&&previous.end>start)previous.end=start;const index=upcoming?project.cues.indexOf(upcoming):project.cues.length;project.cues.splice(index,0,c);selectedId=c.id;selectedIds=new Set([c.id])},'已新增字幕');
     });
-    click('delete-cue', () => { const c = chosen(); if (c)
-        change(() => project.cues = project.cues.filter(v => !targets().some(t => t.id === v.id)), '已删除所选字幕，可撤销'); });
+    click('delete-cue', () => {
+        if (tapping || charTapping) return status('请先结束点拍');
+        const ids = new Set(targets().map(c => c.id));
+        if (ids.size) change(() => { project.cues = project.cues.filter(c => !ids.has(c.id)); }, '已删除 ' + ids.size + ' 句字幕，可撤销');
+    });
     click('split',()=>{
         const c=chosen();
         if(!c||targets().length!==1||tapping||charTapping)return status('请选中一条已定时字幕');
@@ -1715,7 +1816,7 @@ function bind() {
     el<HTMLDialogElement>('export-dialog').addEventListener('cancel', e => { e.preventDefault(); void closeExport(); });
     const tapKeys=new Set<string>();
     document.addEventListener('keydown', e=>{
-        if(document.querySelector('dialog[open]') || (e.target as Element).closest('.inspector')) return;
+        if(document.querySelector('dialog[open]') || (e.target as Element).closest('.inspector, .project-offset')) return;
         if(!(tapping||charTapping)||!['Space','Backspace','Escape'].includes(e.code))return;
         e.preventDefault();e.stopImmediatePropagation();tapKeys.add(e.code);
         if(e.repeat)return;
@@ -1727,6 +1828,7 @@ function bind() {
     document.addEventListener('keydown', e => { const t = e.composedPath()[0] as HTMLElement; if (document.querySelector('dialog[open]')) return; if (e.defaultPrevented || ((e.target as Element).closest('.inspector') && !e.ctrlKey)) return; if ((t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.isContentEditable) && !(e.ctrlKey && ['s','o','g','e'].includes(e.key.toLowerCase())))
         return; if (e.ctrlKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
+        if (t instanceof HTMLInputElement && e.target === el('project-offset')) t.blur();
         void saveNative(e.shiftKey);
     }
     else if (e.ctrlKey && e.key.toLowerCase() === 'o') {
@@ -1756,6 +1858,10 @@ function bind() {
             void tapNext();
         else
             togglePlay();
+    }
+    else if (e.key === 'Delete' && !e.repeat && !cancelGesture && !(e.target as Element).closest('.project-offset')) {
+        e.preventDefault();
+        el('delete-cue').click();
     }
     else if (e.key === 'Backspace' && (tapping || charTapping)) {
         e.preventDefault();

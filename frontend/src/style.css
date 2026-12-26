@@ -172,3 +172,23 @@ sp-picker{
   .import-options .export-choice{min-height:32px;padding:4px 7px}
   .export-feedback{padding:6px 16px}
 }
+.timeline-top{gap:10px;white-space:nowrap}
+.project-offset{display:flex;align-items:center;gap:6px;margin-right:auto;border-left:1px solid var(--border);padding-left:12px}
+.project-offset sp-field-label{padding:0;color:var(--sub)}
+#project-offset{width:110px;min-width:0;font-variant-numeric:tabular-nums}
+.project-offset.has-offset sp-field-label{color:var(--accent)}
+.track-lane{overflow:hidden;touch-action:none}
+.ruler{touch-action:none}
+.clip,.clip.active{padding-inline:0;text-indent:7px}
+.clip .trim-left,.clip .trim-right{width:min(7px,24%)}
+@media(max-width:1180px){.timeline-title .eyebrow{display:none}}
+@media(max-width:930px){
+  .timeline-top{gap:5px;padding-inline:6px}
+  .project-offset{gap:3px;padding-left:6px}
+  .zoom span{display:none}
+  .zoom{width:86px}
+}
+@media(max-width:790px){
+  .timeline-top{flex-wrap:wrap;height:auto;padding-block:4px}
+  .timeline-tools{margin-left:auto}
+}

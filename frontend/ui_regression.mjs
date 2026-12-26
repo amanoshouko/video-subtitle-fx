@@ -222,6 +222,25 @@ const execute=async (page) => {
     page.off('request',observeProxy);
     await page.waitForTimeout(250);s=await saved();assert(s.state.fps===25&&s.state.width===640&&s.state.height===360,'Media probe dimensions/rate');
     log('Real local-video relink, decoded browser frame, exact FFmpeg probe');
+    const unshifted = s;
+    await fill('project-offset', -.375);
+    await wait('status', '提前 0.375');
+    s = await saved();
+    assert(s.file.lyrics === unshifted.file.lyrics, 'Offset preserves raw lyric timestamps');
+    assert(s.file.params.offset === '-0.375' &&
+        s.state.cues.every((c,i) => Math.abs(c.start - unshifted.state.cues[i].start + .375) < 1e-8), 'Offset shifts every cue');
+    await click('reset-offset'); await wait('status', '已归零');
+    await click('undo'); assert(Number(await value('project-offset')) === -.375, 'Undo offset reset');
+    await click('redo'); assert(Number(await value('project-offset')) === 0, 'Redo offset reset');
+    const movingClip = await page.locator('#cue-track .clip').first().boundingBox();
+    await page.mouse.move(movingClip.x + movingClip.width / 2, movingClip.y + movingClip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(movingClip.x + movingClip.width / 2 + 30, movingClip.y + movingClip.height / 2, {steps: 4});
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    s = await saved();
+    assert(s.file.lyrics === unshifted.file.lyrics, 'Escape cancels timeline drag');
+    log('Project offset, native timestamps, reset history and cancelled timeline drag');
     await choose('さくら');await click('locate-cue');await page.waitForFunction(()=>!document.querySelector('#monitor-edit').hidden,null,{timeout:20000});
     let monitor=await page.locator('#monitor-edit').boundingBox(),before=s.state.cues.find(c=>c.text==='さくら');
     await page.mouse.move(monitor.x+monitor.width/2,monitor.y+monitor.height/2);await page.mouse.down();await page.mouse.move(monitor.x+monitor.width/2+32,monitor.y+monitor.height/2-12,{steps:5});await page.mouse.up();s=await saved();assert(Math.abs(s.state.cues.find(c=>c.text==='さくら').x-before.x)>.01,'Real alpha bounds drag position');

@@ -621,6 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                 lines[row["line"]-1]=f"[{m:02d}:{sec/1000:06.3f}] "+lines[row["line"]-1]
                 native["lyrics"]="\n".join(lines)
                 new=C.native_import(native,current["width"],current["height"],current["fps"])
+                new["tappedId"]=next(c["id"] for c in new["cues"] if c["line"]==row["line"])
                 new["duration"]=max(current["duration"],new["duration"])
                 return self.json(200,new)
             if self.path=="/api/project/open":

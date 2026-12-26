@@ -34,6 +34,7 @@ export type Project = {
     height: number;
     fps: number;
     duration: number;
+    offsetBaseDuration?: number;
     cues: Cue[];
     native?: any;
     baseline?: Cue[];
@@ -73,6 +74,25 @@ export type Init = {
 };
 export const clone = <T,>(data: T): T => JSON.parse(JSON.stringify(data));
 export const clamp = (n: number, a: number, b: number) => Math.min(b, Math.max(a, n));
+// Cue times are on the playback clock. Native lyric timestamps exclude the offset.
+export function withProjectOffset(project: Project, offset: number, mediaDuration: number): Project {
+    const previous = Number(project.globalSettings?.offset || 0);
+    const delta = offset - previous;
+    const shift = (time: number) => Math.round((time + delta) * 1e9) / 1e9;
+    const cues = project.cues.map(c => ({ ...c, start: shift(c.start), end: shift(c.end) }));
+    const music = project.native?.music;
+    const anchors = [...(music?.range || []), ...(music?.markers || []).map((m: any) => m.time)].filter(Number.isFinite);
+    // Keep intentional empty tail space, but do not accumulate it on repeated nudges.
+    const last = Math.max(0, ...project.cues.map(c => c.end));
+    const base = mediaDuration || project.offsetBaseDuration ||
+        (previous > 0 && last && project.duration - last < 1 / project.fps
+            ? Math.max(1, project.duration - previous) : project.duration);
+    const duration = Math.max(base, ...anchors, ...cues.map(c => c.end));
+    if (!Number.isFinite(duration) || duration > 12 * 3600)
+        throw Error('偏移后工程将超出 12 小时上限');
+    return { ...project, cues, duration, offsetBaseDuration: base,
+        globalSettings: { ...project.globalSettings, offset: String(offset) } };
+}
 export function formatTime(t: number): string {
     const raw = Math.round(Math.abs(t) * 100);
     const minutes = Math.floor(raw / 6000), seconds = (raw % 6000) / 100;
@@ -88,8 +108,9 @@ export function cueOverlap(left: Cue, right: Cue, allowed: number): number {
     const isLive = (cue: Cue) => cue.settings?.style === 'M' && ['打字', '大字'].includes(cue.settings?.motion);
     return isLive(left) || isLive(right) ? 0 : Math.max(0, Number.isFinite(allowed) ? allowed : .12);
 }
-export function movementBounds(cues: readonly Cue[], ids: ReadonlySet<string>, duration: number, allowed = 0, offset = 0): [number, number] {
+export function movementBounds(cues: readonly Cue[], ids: ReadonlySet<string>, duration: number, allowed = 0, offset = 0, fps = 25): [number, number] {
     const ordered = [...cues].sort((a,b)=>a.start-b.start);
+    const frame = 1 / Math.max(1, fps);
     if (!ordered.some(c=>ids.has(c.id))) return [0,0];
     let lower = -Infinity, upper = Infinity;
     ordered.forEach((row,i) => {
@@ -98,11 +119,11 @@ export function movementBounds(cues: readonly Cue[], ids: ReadonlySet<string>, d
         upper = Math.min(upper, Math.max(0,duration-row.end));
         const before=ordered[i-1], after=ordered[i+1];
         if (before&&!ids.has(before.id)) {
-            const bound=Math.max(before.start+.04,before.end-cueOverlap(before,row,allowed));
+            const bound=Math.max(before.start+frame,before.end-cueOverlap(before,row,allowed));
             lower=Math.max(lower,Math.min(0,bound-row.start));
         }
         if(after&&!ids.has(after.id)) {
-            const bound=Math.min(after.start-.04-row.start,after.start-row.end+cueOverlap(row,after,allowed));
+            const bound=Math.min(after.start-frame-row.start,after.start-row.end+cueOverlap(row,after,allowed));
             upper=Math.min(upper,Math.max(0,bound));
         }
     });
@@ -113,8 +134,8 @@ export function trimBounds(cue:Cue, cues:readonly Cue[], edge:'left'|'right', fp
     const previous=ordered[i-1], next=ordered[i+1], frame=1/Math.max(1,fps), beats=cue.beats||[];
     if(edge==='left') {
         let low=Math.min(cue.start,Math.max(0,offset));
-        if(previous) low=Math.max(low,Math.min(cue.start,Math.max(previous.start+.04,previous.end-cueOverlap(previous,cue,allowed))));
-        const hi=beats.length?Math.min(cue.end-frame,cue.start+beats[0]-.001):cue.end-frame;
+        if(previous) low=Math.max(low,Math.min(cue.start,Math.max(previous.start+frame,previous.end-cueOverlap(previous,cue,allowed))));
+        const hi=Math.min(cue.end-frame, beats.length?cue.start+beats[0]-.001:Infinity, next?next.start-frame:Infinity);
         return [low,Math.max(cue.start,hi)];
     }
     const low=cue.start+Math.max(frame,beats.length?beats.at(-1)!+frame:0);

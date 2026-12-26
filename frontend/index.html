@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/icon.svg"><title>字幕工作台 · Spectrum v0.7.4</title></head>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/icon.svg"><title>字幕工作台 · Spectrum v0.7.5</title></head>
 <body><sp-theme color="dark" scale="medium" system="spectrum">
 <div class="app-shell">
 <header class="appbar">
@@ -48,7 +48,7 @@
 <div class="field-grid"><label>水平 X</label><sp-number-field id="pos-x" min="0" max="100" step="1" hide-stepper value="50"></sp-number-field><label>垂直 Y</label><sp-number-field id="pos-y" min="0" max="100" step="1" hide-stepper value="75"></sp-number-field></div>
 <sp-slider id="position-slider" min="0" max="100" value="75" step="1" label="纵向位置" size="s"></sp-slider>
 </sp-accordion-item>
-<sp-accordion-item label="时间"><div class="field-grid"><label>开始 (秒)</label><sp-number-field id="cue-start" min="0" step="0.04" format-options='{"minimumFractionDigits":2,"maximumFractionDigits":3}'></sp-number-field><label>结束 (秒)</label><sp-number-field id="cue-end" min="0" step="0.04" format-options='{"minimumFractionDigits":2,"maximumFractionDigits":3}'></sp-number-field></div></sp-accordion-item>
+<sp-accordion-item label="时间"><div class="field-grid"><label>开始 (秒)</label><sp-number-field id="cue-start" step="0.001" format-options='{"minimumFractionDigits":2,"maximumFractionDigits":3}'></sp-number-field><label>结束 (秒)</label><sp-number-field id="cue-end" step="0.001" format-options='{"minimumFractionDigits":2,"maximumFractionDigits":3}'></sp-number-field></div></sp-accordion-item>
 </sp-accordion>
 </div><sp-accordion allow-multiple id="advanced-fields"></sp-accordion><div class="inspector-note" id="cue-kana-note"><sp-switch id="kana" checked size="s">缺字时同字体转假名</sp-switch><small>保留原有字体、笔迹、透明渲染规则。</small></div>
 </div><div class="panel-footer"><span id="scope-note">本句 · 非全局修改</span></div></aside>
@@ -56,12 +56,17 @@
 </sp-split-view></div>
 <section class="timeline panel">
 <div class="timeline-top"><div class="timeline-title"><span class="eyebrow">TIMELINE</span><strong>时间轴</strong><span id="timeline-info">8.00 秒 · 25fps</span></div>
+<div class="project-offset" title="正数推迟，负数提前。只移动字幕，保留原始打点、段落标记和工作区间。">
+  <sp-field-label for="project-offset">工程时间偏移（秒）</sp-field-label>
+  <sp-number-field id="project-offset" aria-label="工程时间偏移（秒）" size="s" min="-3600" max="3600" step="0.001" value="0" format-options='{"minimumFractionDigits":3,"maximumFractionDigits":3,"useGrouping":false}'></sp-number-field>
+  <sp-action-button id="reset-offset" quiet size="s" title="将工程时间偏移重置为零">归零</sp-action-button>
+</div>
 <div class="timeline-tools"><sp-action-button id="timeline-menu" quiet title="段落、区间、复制、粘贴">⋯ 操作</sp-action-button><sp-action-button id="snap" selected quiet title="自动吸附：字幕边缘、播放头、段落标记、帧">⌁ 吸附</sp-action-button><sp-action-button id="split" quiet title="分割当前字幕">✂ 分割</sp-action-button><sp-action-button id="delete-cue" quiet title="删除所选字幕">删除</sp-action-button><div class="zoom"><span>缩放</span><sp-slider id="zoom" size="s" min="1" max="4" value="1" step="1" aria-label="时间轴缩放"></sp-slider></div></div></div>
 <div class="timeline-scroll" id="timeline-scroll"><div class="track-head"><div class="ruler-head">时间码</div><div class="track-label"><b>T1</b><span>字幕层</span></div><div class="track-label"><b>V1</b><span>媒体</span></div></div><div class="track-content" id="track-content"><div class="ruler" id="ruler"></div><div class="track-lane" id="cue-track"></div><div class="media-track" id="media-track"><div></div><canvas id="waveform" aria-label="音频波形"></canvas><span id="media-track-label">示例 · 无实际视频</span></div><div class="playhead" id="playhead"><i></i></div></div></div>
 <div class="panel-footer"><span id="timeline-status">拖动字幕块可改时间 · 点击标尺定位</span><span>ProRes 4444 · RGBA</span></div>
 </section>
 </sp-split-view></main>
-<footer class="statusbar"><span><i class="online"></i><span id="status" role="status">连接本地 Python…</span></span><span id="frame-status">真实渲染 · 离线组件 · v0.7.4 工作台</span></footer>
+<footer class="statusbar"><span><i class="online"></i><span id="status" role="status">连接本地 Python…</span></span><span id="frame-status">真实渲染 · 离线组件 · v0.7.5 工作台</span></footer>
 </div>
 <dialog id="gallery-dialog" class="gallery-dialog"><div class="dialog-head"><div><span class="eyebrow">STYLE LIBRARY</span><h2>风格库</h2><p>悬停播放真实字幕动画，点击选择，再明确套用范围。</p></div><sp-action-button id="gallery-close" quiet title="关闭">×</sp-action-button></div><div class="library-toolbar"><sp-action-group quiet id="category"><sp-action-button selected data-category="全部">全部</sp-action-button><sp-action-button data-category="手写">手写</sp-action-button><sp-action-button data-category="Live">Live</sp-action-button><sp-action-button data-category="排版动效">排版动效</sp-action-button></sp-action-group><sp-search id="style-search" placeholder="搜索风格"></sp-search></div><div class="gallery-grid" id="gallery-grid"></div><div class="dialog-footer"><span id="gallery-selected">尚未选择</span><div><sp-button id="preset-open" variant="secondary">我的预设</sp-button><sp-picker value="cue" id="gallery-scope" aria-label="套用范围"><sp-menu-item value="cue">所选字幕</sp-menu-item><sp-menu-item value="global">工程样式</sp-menu-item></sp-picker><sp-button id="gallery-cancel" variant="secondary" treatment="outline">取消</sp-button><sp-button id="gallery-apply" variant="accent" disabled>套用所选风格</sp-button></div></div></dialog>
 <dialog id="inspection-dialog" class="gallery-dialog medium-dialog"><div class="dialog-head"><div><h2>出片检查</h2><p>歌词、时间范围、字体缺字、逐字拍点、Live 重叠和抽查画面。</p></div></div><div id="inspection-list" class="operation-content"></div><div class="dialog-footer"><span id="inspection-info"></span><div><sp-button id="inspection-close" variant="secondary">关闭</sp-button></div></div></dialog>
